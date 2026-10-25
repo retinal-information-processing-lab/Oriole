@@ -1,4 +1,4 @@
-"""Settings (DMD, Wavefront IV, shutter) and the two calibrations, kept in ~/.oriole/config.json."""
+"""Settings (DMD, Wavefront, shutter) and the two calibrations, kept in ~/.oriole/config.json."""
 from __future__ import annotations
 
 import json
@@ -23,8 +23,9 @@ class Config:
     last_dir: str = ""             # last directory used in file dialogs
     linked_bin: str = ""           # last bin the spot bin was merged into
     wfd_root: str = r"E:\wfdIV_20261022"    # Wavefront IV install: wfdIV.exe and GeneratedPhasemasks\
+    wfd5_root: str = ""            # Wavefront V install (not ready yet)
     start_wavefront: bool = True   # Oriole starts Wavefront when it is not running
-    wavefront: str = "IV"          # the Wavefront Oriole drives over TCP: "IV" or "V" (not ready yet)
+    wavefront: str = "IV"          # the Wavefront Oriole drives over TCP: "IV" or "V" (wavefront.VERSIONS)
     experiment_drive: str = "D:\\"  # where the dialog choosing the session's phase mask folder opens
     nidaq_device: str = "Dev1"     # NI-DAQ device driving the shutter (as in Plerion)
     shutter_ao: int = 0            # its analog output channel
@@ -43,11 +44,6 @@ class Config:
     @property
     def holo(self) -> Calibration:
         return Calibration.from_dict(self.holo_cal, HOLO_DEFAULT)
-
-    @property
-    def wfd_output_dir(self) -> str:
-        """Folder Wavefront saves the phase masks in."""
-        return str(Path(self.wfd_root) / "GeneratedPhasemasks")
 
     def to_dict(self) -> dict:
         d = asdict(self)

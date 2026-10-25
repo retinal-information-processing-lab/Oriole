@@ -11,30 +11,10 @@ import numpy as np
 import pytest
 
 from oriole.calibration import HOLO_DEFAULT
-from oriole.holo import (UnsafeSweep, available_masks, drawn_spot, file_dates, files_in, load_script, mask_name,
-                         mask_png, mask_saved, mask_script, off_spot, oriole_files, recorded_spot, sweep,
-                         write_spot_record)
+from oriole.holo import (UnsafeSweep, available_masks, drawn_spot, file_dates, files_in, mask_name, mask_png,
+                         mask_saved, off_spot, oriole_files, recorded_spot, sweep, sweep_logged, write_spot_record)
 
-DHGUI_SCRIPT = Path(__file__).resolve().parents[1] / "DHgui_20261022" / "scripts" / "test.js"
 DATA = Path(__file__).resolve().parent / "data"
-
-
-def test_mask_script_has_dhgui_layout():
-    js = mask_script("Pattern56", -41.0276, 76.1798, 10)
-    assert js.splitlines() == [
-        "for (var id = 0; id <= 500; id++) { deleteProfile(id); }", "cleanAllBlob();", "selectTool(2);", 'setProfileName("Pattern56");', "selectTool(2);",
-        "setIntensity(1);", "drawSpot(-41.0276,76.1798,10.0000);", "proceedPhp();",
-        "var date = new Date();", "var curDate = null;", "do { curDate = new Date(); }",
-        "while(curDate-date < 1000);", "saveProfile(0);", "deleteProfile(0);"]
-    if DHGUI_SCRIPT.exists():           # MATLAB reference (2 spots at intensity 0.5): same structure
-        ref = [l for l in DHGUI_SCRIPT.read_text().splitlines() if not l.startswith(("setIntensity", "drawSpot"))]
-        assert ref == [l for l in js.splitlines()[1:] if not l.startswith(("setIntensity", "drawSpot"))]
-
-
-def test_load_script_is_plerions_with_the_list_emptied():
-    assert load_script(r"E:\wfdIV\GeneratedPhasemasks\Pattern2_000.algoPhp.png") == (
-        "for (var id = 0; id <= 500; id++) { deleteProfile(id); }\ncleanAllBlob();\n"
-        'loadProfile("E:\\\\wfdIV\\\\GeneratedPhasemasks\\\\Pattern2_000.algoPhp.png", 2);\n')
 
 
 def test_drawn_spot(tmp_path):
@@ -91,6 +71,15 @@ def test_sweep_guards(tmp_path, monkeypatch):
         with pytest.raises(UnsafeSweep, match="is a link to another folder"):
             sweep(other / "GeneratedPhasemasks")
         assert (masks / "Pattern2_000.algoPhp.png").exists()
+
+    # said in the log: a refused folder in red (nothing deleted, None), the files left alone in yellow
+    said = []
+    say = lambda text, level: said.append((level, text))           # noqa: E731
+    assert sweep_logged(say, masks, tmp_path / "nope") is None and (masks / "Pattern2_000.algoPhp.png").exists()
+    assert said == [("error", f"refused to sweep: {tmp_path / 'nope'} is not an existing folder; nothing deleted")]
+    assert sweep_logged(say, masks).swept == ["Pattern2_000.algoPhp.png"]
+    assert said[-1] == ("warn", "left alone (not Oriole's or Wavefront's): notes.txt, Pattern1.png")
+    assert sweep_logged(say, masks, report=False).swept == [] and len(said) == 2
 
 
 def test_masks_dates_and_record(tmp_path):

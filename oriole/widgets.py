@@ -321,8 +321,12 @@ class FolderEdit(QtWidgets.QWidget):
         if folder:
             self._set(str(Path(folder)))
 
-    def _set(self, folder: str):
-        folder = folder.strip()
+    def set_folder(self, folder: str):
+        """Show ``folder`` (not an edit: no ``changed``)."""
         self.edit.setText(folder)
         self.edit.setToolTip(folder)
+
+    def _set(self, folder: str):
+        folder = folder.strip()
+        self.set_folder(folder)
         self.changed.emit(folder)

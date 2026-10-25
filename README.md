@@ -15,8 +15,16 @@ desktop shortcut. The usual **Oriole** shortcut keeps running branch `oriole` fr
 Both share `~/.oriole/config.json` (each ignores the other's extra keys). What differs so far:
 * **Window title and menu:** the title says *Oriole TCP*. A **Wavefront** menu chooses the
   Wavefront Oriole drives over TCP: IV, or V (not ready yet).
+* **Wavefront versions, side by side:** each version is a package of `oriole/wavefront/` (`wf4`
+  for IV, `wf5` for V) implementing the same interface (`wavefront/base.py`: its program, its TCP
+  link, its scripts, its words in the log). What every version's link shares (one kept connection,
+  the port read before every send, unique scripts that answer) is `wavefront/tcp.py`. The state
+  machine behind the holo side (`oriole/driver.py`: one script at a time, ping, tick, generation,
+  cleanup, Load) and the window only use that interface, so a version is added without touching
+  them. Wavefront V's port file and message format are there (`wf5/link.py`, tested); what is left
+  to find on the rig before it is ready is listed at the top of `wf5/__init__.py`.
 * **Wavefront IV over TCP:** every script (each mask of a generation, a Load) goes to Wavefront
-  IV's TCP server (`oriole/tcplink.py`). Found on the rig (2026-10-25), by reading Wavefront's
+  IV's TCP server (`oriole/wavefront/wf4/`). Found on the rig (2026-10-25), by reading Wavefront's
   script plugin and trying it:
   * **The port:** Wavefront opens its server by itself at every start, on a new port written to
     `%TEMP%\blueBoxServer` (IP, then port). Oriole reads it there before connecting, as
@@ -72,7 +80,8 @@ Both share `~/.oriole/config.json` (each ignores the other's extra keys). What d
   files, for instance, are never deleted. A `script` folder is never swept.
 * **Still to come:** Wavefront V over TCP (port in `%APPDATA%\idv-photonics\wfdV\tcpPort.txt`; a
   message is a magic number `0xABCDEF88`, then a length, the command and a CRC-16, as in Plerion's
-  `pythonToWfdVTcpCom.py`). Maybe Wavefront IV saving straight into the session's folder: its
+  `pythonToWfdVTcpCom.py`: `oriole/wavefront/wf5/`, not tried on the rig yet). Maybe Wavefront IV
+  saving straight into the session's folder: its
   `mainSettings.setCurrentFolder(QString)` isn't reachable from scripts, but one line in
   `invoke.xml` (inside `wfdIV.cfg`, a plain zip the launcher unpacks to TEMP at every start) would
   make it so.
@@ -210,8 +219,8 @@ desktop), and it is then installed again in a new folder: pick that one. The **?
 (`Documents\wfdIV.ifta2D-181220.00.zip`) into `wfdIV_<date>`, make its `script` and
 `GeneratedPhasemasks` folders, double-click `log.bat` (it writes the file `log`), drag `log` onto
 `wfdIV.exe`, click in the password box and press Ctrl, A and R together, close Wavefront, then pick
-the new folder in Oriole and press Start (Oriole TCP needs only `GeneratedPhasemasks`; `script` is
-for Plerion and Oriole on `oriole`).
+the new folder in Oriole and press Start (Oriole TCP needs `GeneratedPhasemasks`, and `script` to
+tick Wavefront's Tcp server; Plerion and Oriole on `oriole` use `script` too).
 The 🧹 next to the session's phase mask folder sweeps it after a confirmation (it lists how many
 files and their dates). 📂 opens it in the file explorer.
 
@@ -229,14 +238,17 @@ writes: `Pattern<n>_000.*` and `Pattern_spots.json`. Any other file is left alon
 log; it doesn't turn Generate yellow either.
 
 **Starting Wavefront.** When Oriole opens and Wavefront is not running (*start Wavefront with
-Oriole*, holo *Settings*), or with **Start**, Oriole starts it from the Wavefront folder; then tick
-its *Tcp server*. As tried on the rig, Wavefront reads its settings, shared by every install, from
-`%APPDATA%\wfdIV\wfdIV.ini` when it starts: Oriole sets `[mainSettings] rootPath` (the folder masks
-are saved in: this install's `GeneratedPhasemasks`) there first, every other line left as it is.
+Oriole*, holo *Settings*), or with **Start**, Oriole starts it from the Wavefront folder, then
+ticks its *Tcp server* (above). As tried on the rig, Wavefront reads its settings, shared by every
+install, from `%APPDATA%\wfdIV\wfdIV.ini` when it starts: Oriole sets `[mainSettings] rootPath` (the
+folder masks are saved in: this install's `GeneratedPhasemasks`) and `[scriptEngine] autoload` there
+first, every other line left as it is.
 The line under the folder says Wavefront's state (checked every second): not running, starting…,
-running, *TCP ✓ (port n)* (its server reached, in green), *TCP server not reachable*, or *another
-install* (it runs from another folder: an error in the log, Generate and Load refused). Once it is
-ready (its window open) Oriole connects to its TCP server (**Check** does it again). A core that is
+running, *ticking its Tcp server…*, *TCP ✓ (port n)* (it answered Oriole's scripts, in green), *no
+answer (tick Tcp server)*, *TCP server not reachable*, or *another install* (it runs from another
+folder: an error in the log, Generate and Load refused). Once it is ready (its window open, also
+when a new Wavefront process is found already open) Oriole pings it 2 s later (**Check** does it
+again). A core that is
 empty or missing (licence), a missing `GeneratedPhasemasks` folder, or a Wavefront that does not
 start within 20 s, is said in the log, with the other installs
 next to it. A Wavefront started by hand that saves its masks elsewhere (`rootPath`, e.g. right
@@ -271,16 +283,29 @@ on exit: close it before starting a Plerion protocol.
 oriole/
   calibration.py  the 5-number manual calibration, the expected epi image size
   camera.py       Snap / Live from the running Micro-Manager (pycro-manager server, pyjavaz)
-  wavefront.py    Wavefront IV the program: start (wfdIV.ini), installs, processes
-  tcplink.py      Wavefront IV's TCP server: its port, the message format, the connection
+  wavefront/      the Wavefront programs Oriole drives over TCP, one package per version
+    __init__.py     the versions (VERSIONS: the Wavefront menu), the one chosen in the config
+    base.py         what Oriole needs from any version (the interface)
+    tcp.py          what every version's link shares: one kept connection, unique scripts, answers
+    winproc.py      processes and windows of this PC (Windows), starting a program
+    qtini.py        QSettings ini files (a key read, keys set, every other line kept)
+    wf4/            Wavefront IV: program (install, wfdIV.ini, script folder), link (blueBoxServer,
+                    QDataStream, ORIOLE DONE / ERROR), scripts (mask, Load, Tcp server tick), help
+    wf5/            Wavefront V, not ready yet: link (tcpPort.txt, magic + CRC-16), what is left to do
+  driver.py       the holo state machine, without Qt: Wavefront watched, its scripts one at a time,
+                  ping / tick, generation (checks, retries, abort, cleanup, masks stored), Load
+  holo.py         Wavefront's field, mask files and checks, folder sweeps, masks stored, spot record
   visual.py       spots -> DMD discs, spot bin + json, merge into a linked bin
-  holo.py         Wavefront scripts and field, mask checks, folder sweeps, masks stored, spot record
   shutter.py      NI-DAQ analog-output shutter
   binfile.py      lab bin reader / writer (numpy 2)
   images.py       image loading (grey)
   config.py       settings + calibrations (~/.oriole/config.json)
+  journal.py      the log kept on disk (~/.oriole/oriole-tcp-journal.log), internal error tracebacks
+  text.py         small helpers for the lines of the log
   theme.py        colours and styles (dark theme from Plerion)
   widgets.py      the image view (spots, SLM ring, Wavefront's field), calibration box, small factories
-  gui.py          the window: settings, spots, extract / merge, Wavefront jobs (generate, Load), shutter
-tests/            pytest (Wavefront, Micro-Manager and NI-DAQ simulated)
+  help.py         the help page (with the part of the Wavefront driven)
+  gui.py          the window (the driver's View): settings, spots, extract / merge, holo, shutter
+tests/            pytest (Wavefront, Micro-Manager and NI-DAQ simulated; test_driver: the driver
+                  without Qt, driving a pretend Wavefront version)
 ```

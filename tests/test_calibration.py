@@ -55,8 +55,9 @@ def test_config_keeps_calibrations_and_reads_legacy_aule(tmp_path, monkeypatch):
 def test_config_wavefront_folders_from_one_root():
     from pathlib import Path
     from oriole.config import Config
+    from oriole.wavefront import WavefrontIV
     cfg = Config(wfd_root=r"E:\wfdIV_20261022")
-    assert Path(cfg.wfd_output_dir) == Path(r"E:\wfdIV_20261022\GeneratedPhasemasks")
+    assert WavefrontIV(cfg.wfd_root).output_dir == Path(r"E:\wfdIV_20261022\GeneratedPhasemasks")
     old = Config.from_dict({"wfd_script_dir": r"D:\wfd\script", "wfd_output_dir": r"D:\wfd\GeneratedPhasemasks"})
     assert Path(old.wfd_root) == Path(r"D:\wfd") and "wfd_script_dir" not in old.to_dict()
 

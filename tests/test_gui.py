@@ -3,7 +3,6 @@ import json
 import os
 import re
 import shutil
-import time
 from pathlib import Path
 
 import imageio.v2 as imageio
@@ -18,10 +17,11 @@ from oriole.binfile import read_header  # noqa: E402
 from oriole.camera import CameraError  # noqa: E402
 from oriole.config import Config  # noqa: E402
 from oriole.gui import MainWindow, apply_dark_theme  # noqa: E402
-from oriole import holo, tcplink, wavefront  # noqa: E402
+from oriole import driver, holo, wavefront  # noqa: E402
 from oriole.shutter import ShutterError  # noqa: E402
-from oriole.tcplink import LinkError  # noqa: E402
-from tests.conftest import EXISTING_BIN  # noqa: E402
+from oriole.wavefront import Process, WavefrontIV, qtini  # noqa: E402
+from oriole.wavefront.wf4.scripts import EMPTY_LIST  # noqa: E402
+from tests.conftest import EXISTING_BIN, FakeLink  # noqa: E402
 from tests.test_camera import wait_for  # noqa: E402
 
 
@@ -44,50 +44,12 @@ class FakeTask:
         self.log.append("close")
 
 
-class FakeLink:
-    """Wavefront IV's TCP server as Oriole sees it (tcplink.Wavefront4Link): the scripts sent, in order (unwrapped),
-    and their ids. A ping or a Load answers at once while ``runs`` (Tcp server ticked); a mask's script answers once the
-    test has Wavefront save its mask (_simulate_wavefront: answer()). ``down``: not reachable."""
-    PORT = 59454
-
-    def __init__(self, port_file=None):
-        self.sent, self.sids, self.queue = [], [], []
-        self.down, self.runs, self.port, self.connections, self.next_id = False, True, None, 0, 100
-
-    def script(self, js: str) -> tuple[int, str]:
-        self.next_id += 1
-        return self.next_id, tcplink.wrap(js, self.next_id)
-
-    def send(self, js: str) -> int:
-        if self.down:
-            raise LinkError(f"Wavefront IV not reachable over TCP (port {self.PORT}): refused")
-        if self.port is None:
-            self.port, self.connections = self.PORT, self.connections + 1
-        sid, _ = self.script(js)
-        self.sent.append(js)
-        self.sids.append(sid)
-        if self.runs and "saveProfile" not in js:
-            self.answer(sid)
-        return sid
-
-    def answer(self, sid: int | None = None, error: str = ""):
-        """Wavefront ran script ``sid`` (the last one sent): DONE, or ERROR with ``error``."""
-        if self.runs:
-            self.queue.append(("ERROR" if error else "DONE", self.sids[-1] if sid is None else sid, error))
-
-    def answers(self):
-        out, self.queue = self.queue, []
-        return out
-
-    def close(self):
-        self.port = None
-
-
 @pytest.fixture(autouse=True)
 def fake_link(monkeypatch, tmp_path):
-    """No test reaches the Wavefront of this PC, nor writes in the journal of this PC."""
-    monkeypatch.setattr("oriole.tcplink.Wavefront4Link", FakeLink)
-    monkeypatch.setattr("oriole.gui.JOURNAL_PATH", tmp_path / "journal.log")
+    """No test reaches the Wavefront of this PC (FakeLink: _simulate_wavefront), nor writes in the journal of this
+    PC."""
+    monkeypatch.setattr("oriole.wavefront.wf4.link.Wavefront4Link", FakeLink)
+    monkeypatch.setattr("oriole.journal.PATH", tmp_path / "journal.log")
 
 
 @pytest.fixture
@@ -102,14 +64,14 @@ def window(qapp, tmp_path, monkeypatch):
         asked.append((title, text, choices))
         return answers[title]
     monkeypatch.setattr(MainWindow, "_choose", choose)
-    monkeypatch.setattr("oriole.wavefront.SUPPORTED", False)       # the Wavefront of this PC is never touched
+    monkeypatch.setattr("oriole.wavefront.winproc.SUPPORTED", False)       # the Wavefront of this PC is never touched
     cfg = Config(wfd_root=str(tmp_path / "wfd"), start_wavefront=False)
-    os.makedirs(cfg.wfd_output_dir)
+    os.makedirs(tmp_path / "wfd" / "GeneratedPhasemasks")
     (tmp_path / "wfd" / "wfdIV.exe").write_bytes(b"")   # a Wavefront install: its folders may be swept
     experiment = tmp_path / "experiment"                # the session's phase mask folder is made in it
     experiment.mkdir()
     monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(experiment)))
-    monkeypatch.setattr("oriole.holo.STORE_SETTLE_S", 0)                 # masks stored as soon as the last is saved
+    monkeypatch.setattr("oriole.driver.STORE_SETTLE_S", 0)                 # masks stored as soon as the last is saved
     w = MainWindow(cfg, config_path=tmp_path / "cfg.json")
     w.set_mask_folder(experiment)                       # as chosen at the first Generate
     w.daq_log, w.asked, w.answers = daq_log, asked, answers
@@ -129,21 +91,27 @@ def _simulate_wavefront(w, drawn_at=None, out=None, save=True) -> str:
     """What Wavefront IV does with the last script sent over TCP: run it (saving the mask and the spot it drew if
     asked, in ``out``, the folder it started with, by default the Wavefront folder's; the spot elsewhere with
     ``drawn_at``; nothing saved without ``save``), then answer DONE."""
-    js = w.link.sent[-1]
+    js = w.wf.link.sent[-1]
     m = re.search(r'setProfileName\("(\w+)"\);', js)
     if m and "saveProfile" in js and save:
-        out = Path(out or w.config.wfd_output_dir)
+        out = Path(out or w.wf.output_dir)
         x, y, d = map(float, re.search(r"drawSpot\(([-\d.]+),([-\d.]+),([-\d.]+)\);", js).groups())
         _raw_src(out / f"{m.group(1)}_000.rawSrc.png", *(drawn_at or (x, y)), d)
         (out / f"{m.group(1)}_000.algoPhp.png").write_bytes(b"png")
-    w.link.answer()
+    w.wf.link.answer()
     w.poll()
     return js
 
 
+def _first_check(w):
+    """FIRST_CHECK_S after Wavefront is ready: its first ping (answered at once if it runs Oriole's scripts)."""
+    w.driver.check_at -= driver.FIRST_CHECK_S
+    w.poll()
+
+
 def _generate(w):
     w.generate()
-    assert w.link.sent[-1].startswith(holo.EMPTY_LIST + "\n")
+    assert w.wf.link.sent[-1].startswith(EMPTY_LIST + "\n")
 
 
 def _load(w):
@@ -200,7 +168,7 @@ def test_end_to_end(window, tmp_path, monkeypatch):
     assert "spot 1 at frames 15/16" in log()
 
     # --- holo: a mask in a phase mask folder turns Generate yellow; Generate then warns, sweeps only on a yes
-    out_dir, masks = Path(w.config.wfd_output_dir), w.mask_dir
+    out_dir, masks = Path(w.wf.output_dir), w.mask_dir
     assert masks == tmp_path / "experiment" / "Phasemasks" and masks.is_dir() and w.lbl_output_dir.text() == str(masks)
     old = masks / "Pattern7_000.algoPhp.png"
     old.write_bytes(b"old")
@@ -211,7 +179,7 @@ def test_end_to_end(window, tmp_path, monkeypatch):
     w.answers["Phase mask folders not empty"] = None    # Cancel
     w.generate()
     assert "phase mask folder of this session: 1 file (1 mask), dated 2026 10 20" in w.asked[-1][1]
-    assert "not generating: the phase mask folders must be empty" in log() and old.exists() and not w.link.sent
+    assert "not generating: the phase mask folders must be empty" in log() and old.exists() and not w.wf.link.sent
     (out_dir / "Pattern4_000.algoPhp.png").write_bytes(b"left")     # a mask left in Wavefront's own folder
     w.answers["Phase mask folders not empty"] = "sweep"
     w.generate()
@@ -226,9 +194,9 @@ def test_end_to_end(window, tmp_path, monkeypatch):
     assert 'setProfileName("Pattern1");' in js1 and "drawSpot(19.4000,5.4000,10.0000);" in js1
     assert w.btn_generate.text() == "■ STOP"          # the folder watcher's refresh keeps STOP
     js2 = _simulate_wavefront(w)
-    assert 'setProfileName("Pattern2");' in js2 and "saveProfile(0);" in js2 and len(w.link.sent) == 2
+    assert 'setProfileName("Pattern2");' in js2 and "saveProfile(0);" in js2 and len(w.wf.link.sent) == 2
     assert w.btn_generate.text() == "GENERATE PHASE MASKS" and f"2 phase masks saved in {masks}" in log()
-    assert w.wf_port == FakeLink.PORT                   # the port the scripts went to
+    assert w.driver.port == FakeLink.PORT                   # the port the scripts went to
     assert not holo.oriole_files(out_dir)               # moved from Wavefront's folder into the session's
     assert [p.name for p in holo.oriole_files(masks)] == ["Pattern1_000.algoPhp.png", "Pattern1_000.rawSrc.png",
                                                           "Pattern2_000.algoPhp.png", "Pattern2_000.rawSrc.png",
@@ -242,15 +210,15 @@ def test_end_to_end(window, tmp_path, monkeypatch):
     w.combo_mask.setCurrentText("2")
     w.btn_load_mask.click()
     escaped = str(masks / "Pattern2_000.algoPhp.png").replace("\\", "\\\\")
-    assert w.link.sent[-1] == f'{holo.EMPTY_LIST}\ncleanAllBlob();\nloadProfile("{escaped}", 2);\n'
-    assert log().splitlines()[-1].endswith("SLM: loading Pattern2") and w.slm_spot is None and w.script_running
+    assert w.wf.link.sent[-1] == f'{EMPTY_LIST}\ncleanAllBlob();\nloadProfile("{escaped}", 2);\n'
+    assert log().splitlines()[-1].endswith("SLM: loading Pattern2") and w.slm_spot is None and w.driver.script_running
     w.poll()                                            # its answer
-    assert log().splitlines()[-1].endswith("SLM: Pattern2 loaded") and w.slm_spot is not None and not w.jobs
-    w.link.down = True
+    assert log().splitlines()[-1].endswith("SLM: Pattern2 loaded") and w.slm_spot is not None and not w.driver.jobs
+    w.wf.link.down = True
     w.btn_load_mask.click()
     assert f"Pattern2 not loaded: Wavefront IV not reachable over TCP (port {FakeLink.PORT})" in log()
-    assert w.slm_spot is None and w.wf_port is False and len(w.link.sent) == 3
-    w.link.down = False
+    assert w.slm_spot is None and w.driver.reachable is False and len(w.wf.link.sent) == 3
+    w.wf.link.down = False
 
     # --- the mask folder's broom, after a yes
     w.answers["Sweep the phase mask folder"] = None
@@ -307,85 +275,85 @@ def test_unanswered_scripts_are_sent_again_then_abort(window, monkeypatch):
     w = window
     log = w.log_view.toPlainText
     last = lambda: log().splitlines()[-1]                           # noqa: E731
-    out_dir = Path(w.config.wfd_output_dir)
+    out_dir = Path(w.wf.output_dir)
     w.set_image(np.zeros((512, 672), np.float32))
     for x, y in ((100.0, 100.0), (300.0, 200.0)):
         w._on_click(x, y, False)
     _generate(w)
-    monkeypatch.setattr("oriole.holo.MASK_WAIT_S", -1)
+    monkeypatch.setattr("oriole.driver.MASK_WAIT_S", -1)
     w.poll()                                                        # no answer in time
     assert "Wavefront did not run the Pattern1 script within -1 s (attempt 1/3): sending it again" in log()
-    assert len(w.link.sent) == 2 and w.link.sent[1] == w.link.sent[0]
-    assert w.link.sids[1] != w.link.sids[0]                         # the same mask, a new script: Wavefront runs it
-    monkeypatch.setattr("oriole.holo.MASK_WAIT_S", 10.0)
-    w.link.answer(w.link.sids[0])                                   # the first send answers late: nothing to do
+    assert len(w.wf.link.sent) == 2 and w.wf.link.sent[1] == w.wf.link.sent[0]
+    assert w.wf.link.sids[1] != w.wf.link.sids[0]                         # the same mask, a new script: Wavefront runs it
+    monkeypatch.setattr("oriole.driver.MASK_WAIT_S", 10.0)
+    w.wf.link.answer(w.wf.link.sids[0])                                   # the first send answers late: nothing to do
     w.poll()
-    assert w.jobs[0].answered is None and len(w.link.sent) == 2
+    assert w.driver.jobs[0].answered is None and len(w.wf.link.sent) == 2
     _simulate_wavefront(w)                                          # the second one runs
     assert "computing Pattern2 (2 of 2)" in last()                  # attempts start again for the next mask
-    monkeypatch.setattr("oriole.holo.MASK_WAIT_S", -1)
+    monkeypatch.setattr("oriole.driver.MASK_WAIT_S", -1)
     for k in (1, 2):
         w.poll()
         assert f"did not run the Pattern2 script within -1 s (attempt {k}/3): sending it again" in log()
     w.poll()
     assert "Pattern2 script within -1 s (attempt 3/3): generation aborted; cleaning up in 2 s" in log()
-    assert len(w.link.sent) == 5 and w.wf_answers is False          # no answer at all: pinged until it runs them
+    assert len(w.wf.link.sent) == 5 and w.driver.runs_scripts is False          # no answer at all: pinged until it runs them
     (out_dir / "Pattern2_000.algoPhp.png").write_bytes(b"png")     # Wavefront was still computing: saved late
-    w.cleanup["at"] -= holo.ABORT_WAIT_S                               # 2 s later
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S                               # 2 s later
     w.poll()
     assert ("cleaned up after the abort: Wavefront's phase mask folder emptied (3 files: Pattern1_000.algoPhp.png, "
             'Pattern1_000.rawSrc.png, Pattern2_000.algoPhp.png); Wavefront IV did not answer: tick "Tools → Script '
             'engine → Tcp server" in Wavefront IV if it is not') in last()
-    assert not any(out_dir.iterdir()) and not w.jobs
+    assert not any(out_dir.iterdir()) and not w.driver.jobs
     assert w.btn_generate.text() == "GENERATE PHASE MASKS" and "#00FF00" in w.btn_generate.styleSheet()
 
     # it does not answer: Generate says so at once, until a ping is answered
     w.generate()
-    assert "Wavefront IV does not run Oriole's scripts: tick" in last() and not w.jobs
-    w.ping()
+    assert "Wavefront IV does not run Oriole's scripts: tick" in last() and not w.driver.jobs
+    w.driver.ping()
     w.poll()
-    assert w.wf_answers is True and w.lbl_wavefront.text().startswith("Wavefront")
+    assert w.driver.runs_scripts is True and w.lbl_wavefront.text().startswith("Wavefront")
 
     # answered, but its mask not saved (an empty file is not a saved mask): aborted
-    monkeypatch.setattr("oriole.holo.SAVE_WAIT_S", -1)
-    monkeypatch.setattr("oriole.holo.MASK_WAIT_S", 10.0)
+    monkeypatch.setattr("oriole.driver.SAVE_WAIT_S", -1)
+    monkeypatch.setattr("oriole.driver.MASK_WAIT_S", 10.0)
     _generate(w)
     (out_dir / "Pattern1_000.algoPhp.png").write_bytes(b"")
     _simulate_wavefront(w, save=False)
     assert ("Wavefront ran the Pattern1 script but did not save Pattern1_000.algoPhp.png: generation aborted"
-            in log()) and not w.jobs
-    w.cleanup["at"] -= holo.ABORT_WAIT_S
+            in log()) and not w.driver.jobs
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S
     w.poll()
 
     # a script error: aborted, Wavefront's message said
     _generate(w)
-    w.link.answer(error="ReferenceError: Can't find variable: drawSpot")
+    w.wf.link.answer(error="ReferenceError: Can't find variable: drawSpot")
     w.poll()
     assert ("Wavefront: the Pattern1 script failed (ReferenceError: Can't find variable: drawSpot): generation "
-            "aborted") in log() and not w.jobs
+            "aborted") in log() and not w.driver.jobs
 
 
 def test_stop_waits_for_wavefront_then_sweeps(window, monkeypatch):
     w = window
     log = w.log_view.toPlainText
-    out_dir = Path(w.config.wfd_output_dir)
+    out_dir = Path(w.wf.output_dir)
     w.set_image(np.zeros((512, 672), np.float32))
     for x, y in ((100.0, 100.0), (300.0, 200.0), (400.0, 300.0)):
         w._on_click(x, y, False)
     w.btn_generate.click()
     for _ in range(2):                                              # Pattern1, Pattern2
         _simulate_wavefront(w)
-    assert w.btn_generate.text() == "■ STOP" and len(w.link.sent) == 3
+    assert w.btn_generate.text() == "■ STOP" and len(w.wf.link.sent) == 3
     w.btn_generate.click()
     assert "STOP pressed: generation aborted; cleaning up in 2 s, Wavefront may still be computing" in log()
-    assert not w.jobs and not w.btn_generate.isEnabled() and not w.btn_load_mask.isEnabled()
+    assert not w.driver.jobs and not w.btn_generate.isEnabled() and not w.btn_load_mask.isEnabled()
     w.poll()
     assert w.btn_generate.text() == "CLEANING UP IN 2 s"
     assert len(list(out_dir.iterdir())) == 4                    # nothing swept yet
     w.generate()
     w.btn_sweep_masks.click()
-    assert "still computing the previous masks" in log() and "not now" in log() and not w.jobs
-    w.cleanup["at"] -= holo.ABORT_WAIT_S                               # 2 s later
+    assert "still computing the previous masks" in log() and "not now" in log() and not w.driver.jobs
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S                               # 2 s later
     w.poll()
     assert ("cleaned up after the abort: Wavefront's phase mask folder emptied (4 files: Pattern1_000.algoPhp.png, "
             "Pattern1_000.rawSrc.png, Pattern2_000.algoPhp.png, Pattern2_000.rawSrc.png)") in log().splitlines()[-1]
@@ -393,9 +361,9 @@ def test_stop_waits_for_wavefront_then_sweeps(window, monkeypatch):
     assert w.btn_generate.isEnabled() and w.btn_generate.text() == "GENERATE PHASE MASKS" and w.combo_mask.count() == 0
     w.poll()                                                        # a late tick of the timer does nothing
     w.btn_generate.click()
-    assert w.jobs and "computing Pattern1 (1 of 3)" in log().splitlines()[-1]
+    assert w.driver.jobs and "computing Pattern1 (1 of 3)" in log().splitlines()[-1]
     w.close()                                                       # closing sweeps at once
-    assert not w.jobs and "cleaned up after the abort" in log().splitlines()[-1]
+    assert not w.driver.jobs and "cleaned up after the abort" in log().splitlines()[-1]
 
 
 def test_one_script_at_a_time(window, monkeypatch):
@@ -407,37 +375,37 @@ def test_one_script_at_a_time(window, monkeypatch):
     for x, y in ((100.0, 100.0), (300.0, 200.0)):
         w._on_click(x, y, False)
     _generate(w)
-    out = Path(w.config.wfd_output_dir)                 # Pattern1 saved, its script not ended yet
+    out = Path(w.wf.output_dir)                 # Pattern1 saved, its script not ended yet
     _raw_src(out / "Pattern1_000.rawSrc.png", *w.config.holo.to_um(w.spots[:1], (512, 672))[0], 10.0)
     (out / "Pattern1_000.algoPhp.png").write_bytes(b"png")
     w.poll()
-    assert len(w.link.sent) == 1 and w.jobs[0].name == "Pattern1"
-    w.link.answer()                                     # it ended: the next one at once
+    assert len(w.wf.link.sent) == 1 and w.driver.jobs[0].name == "Pattern1"
+    w.wf.link.answer()                                     # it ended: the next one at once
     w.poll()
-    assert len(w.link.sent) == 2 and 'setProfileName("Pattern2");' in w.link.sent[-1]
+    assert len(w.wf.link.sent) == 2 and 'setProfileName("Pattern2");' in w.wf.link.sent[-1]
     _simulate_wavefront(w)
     assert "2 phase masks saved" in log()
 
     # a Load not answered yet: no other Load, no Generate
-    w.link.runs = False
+    w.wf.link.runs = False
     w.combo_mask.setCurrentText("1")
     w.btn_load_mask.click()
-    assert len(w.link.sent) == 3 and w.script_running and log().splitlines()[-1].endswith("SLM: loading Pattern1")
+    assert len(w.wf.link.sent) == 3 and w.driver.script_running and log().splitlines()[-1].endswith("SLM: loading Pattern1")
     w.btn_load_mask.click()
     w.generate()
-    assert len(w.link.sent) == 3 and not w.jobs and log().count("not now: Wavefront is running Oriole's last script") == 2
+    assert len(w.wf.link.sent) == 3 and not w.driver.jobs and log().count("not now: Wavefront is running Oriole's last script") == 2
 
     # ... and none in time: not loaded (what the SLM shows is unknown), Wavefront does not run the scripts
-    w.waiting["sent"] -= tcplink.LOAD_WAIT_S
+    w.driver.waiting.sent -= driver.LOAD_WAIT_S
     w.poll()
     assert "Pattern1 not loaded: Wavefront did not answer within 5 s" in log() and w.slm_spot is None
-    assert w.wf_answers is False and not w.script_running
+    assert w.driver.runs_scripts is False and not w.driver.script_running
 
 
 def test_a_generation_keeps_its_folders(window, tmp_path):
     w = window
     log = w.log_view.toPlainText
-    out_dir, masks = Path(w.config.wfd_output_dir), w.mask_dir
+    out_dir, masks = Path(w.wf.output_dir), w.mask_dir
     other = tmp_path / "wfdIV_other"                    # another install, picked as the Wavefront folder meanwhile
     (other / "GeneratedPhasemasks").mkdir(parents=True)
     (other / "wfdIV.exe").write_bytes(b"")
@@ -463,7 +431,7 @@ def test_a_generation_keeps_its_folders(window, tmp_path):
     x1, y1 = map(float, re.search(r"drawSpot\(([-\d.]+),([-\d.]+),", js1).groups())
     _simulate_wavefront(w, drawn_at=(x1, y1), out=other / "GeneratedPhasemasks")
     assert "Pattern2 holds a spot drawn at" in log()
-    w.cleanup["at"] -= holo.ABORT_WAIT_S
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S
     w.poll()
     assert not any((other / "GeneratedPhasemasks").iterdir()) and kept.exists()
 
@@ -471,7 +439,7 @@ def test_a_generation_keeps_its_folders(window, tmp_path):
 def test_mask_holding_another_spot_aborts(window, monkeypatch):
     w = window
     log = w.log_view.toPlainText
-    out_dir = Path(w.config.wfd_output_dir)
+    out_dir = Path(w.wf.output_dir)
     w.set_image(np.zeros((512, 672), np.float32))
     for x, y in ((100.0, 100.0), (300.0, 200.0), (400.0, 300.0)):
         w._on_click(x, y, False)
@@ -481,7 +449,7 @@ def test_mask_holding_another_spot_aborts(window, monkeypatch):
     _simulate_wavefront(w, drawn_at=(x1, y1))                       # Pattern2 saved with spot 1
     assert re.search(r"Pattern2 holds a spot drawn at \(-15\d\.\d, 9\d\.\d\) µm, not at \(-18\.8, 29\.2\) µm \(spot 2\): "
                      r"generation aborted", log()) and abs(x1 + 151.8) < 1 and abs(y1 - 96.2) < 1
-    w.cleanup["at"] -= holo.ABORT_WAIT_S                               # 2 s later
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S                               # 2 s later
     w.poll()
     assert "restart Wavefront IV and generate again" in log().splitlines()[-1] and not any(out_dir.iterdir())
 
@@ -490,7 +458,7 @@ def test_mask_holding_another_spot_aborts(window, monkeypatch):
     _simulate_wavefront(w, drawn_at=(1000.0, 1000.0))
     assert re.search(r"⚠ Pattern1 HOLDS NO SPOT: Wavefront drew nothing for spot 1 at \(-15\d\.\d, 9\d\.\d\) µm "
                      r"\(outside its field\?\)", log())
-    assert w.jobs and "computing Pattern2 (2 of 3)" in log().splitlines()[-1]
+    assert w.driver.jobs and "computing Pattern2 (2 of 3)" in log().splitlines()[-1]
 
 
 def test_spots_outside_the_slm_field(window, monkeypatch):
@@ -515,7 +483,7 @@ def test_spots_outside_the_slm_field(window, monkeypatch):
                            "right click on a spot removes it; Remove spots removes them all (Undo brings them back) "
                            "and generates the others.",
                            {"remove": "Remove spots and generate", "anyway": "Generate anyway"})
-    assert not w.jobs and not w.link.sent and len(w.spots) == 3 and old.exists()
+    assert not w.driver.jobs and not w.wf.link.sent and len(w.spots) == 3 and old.exists()
     assert [a[0] for a in w.asked] == [title]           # no sweep asked
     old.unlink()
     assert f"not generating: {off} outside the SLM field (a right click on a spot removes it)" in log()
@@ -534,7 +502,7 @@ def test_spots_outside_the_slm_field(window, monkeypatch):
     w.answers.update({title: "remove", "Phase mask folders not empty": "sweep"})
     w.generate()                                                    # (after sweeping the masks just made)
     assert w.spots == [(336.0, 256.0)] and "removed spot 2, spot 3: outside the SLM field (Undo brings them back)" in log()
-    assert len(w.jobs) == 1 and "computing Pattern1 (1 of 1)" in last() and log().count("⚠ OUTSIDE") == 1
+    assert len(w.driver.jobs) == 1 and "computing Pattern1 (1 of 1)" in last() and log().count("⚠ OUTSIDE") == 1
     _simulate_wavefront(w)
     assert "1 phase mask saved" in last()
     w.undo()
@@ -544,13 +512,13 @@ def test_spots_outside_the_slm_field(window, monkeypatch):
     w.clear()
     w._on_click(660.0, 256.0, False)
     w.generate()
-    assert not w.spots and not w.jobs and "not generating: no spot left in the SLM field" in last()
+    assert not w.spots and not w.driver.jobs and "not generating: no spot left in the SLM field" in last()
 
 
 def test_cleanup_sweeps_until_the_folders_are_empty(window, monkeypatch):
     w = window
     log = w.log_view.toPlainText
-    out_dir = Path(w.config.wfd_output_dir)
+    out_dir = Path(w.wf.output_dir)
     w.set_image(np.zeros((512, 672), np.float32))
     for x, y in ((100.0, 100.0), (300.0, 200.0)):
         w._on_click(x, y, False)
@@ -563,33 +531,33 @@ def test_cleanup_sweeps_until_the_folders_are_empty(window, monkeypatch):
             raise PermissionError("in use")
         return unlink(self, *a, **k)
     monkeypatch.setattr(Path, "unlink", unlink_unless_in_use)
-    monkeypatch.setattr("oriole.holo.ABORT_WAIT_S", 0)
+    monkeypatch.setattr("oriole.driver.ABORT_WAIT_S", 0)
     _generate(w)
     _simulate_wavefront(w)
     w.btn_generate.click()                                          # STOP
     w.poll()
-    assert (out_dir / "Pattern1_000.algoPhp.png").exists() and w.btn_generate.text() == "CLEANING UP…"
+    assert (out_dir / "Pattern1_000.algoPhp.png").exists() and w.btn_generate.text() == "CLEANING UP IN 1 s"
     w.poll()
-    assert w.cleanup["sweeps"] == 1 and w.btn_generate.text() == "CLEANING UP IN 1 s"     # again 1 s later
-    w.cleanup["at"] -= 1
+    assert w.driver.cleanup.sweeps == 1 and w.btn_generate.text() == "CLEANING UP IN 1 s"     # again 1 s later
+    w.driver.cleanup.at -= 1
     w.poll()
-    assert w.cleanup["sweeps"] == 2
-    w.cleanup["at"] -= 1
+    assert w.driver.cleanup.sweeps == 2
+    w.driver.cleanup.at -= 1
     w.poll()
-    assert w.cleanup is None and not any(out_dir.iterdir())
+    assert w.driver.cleanup is None and not any(out_dir.iterdir())
     assert ("cleaned up after the abort (3 sweeps): Wavefront's phase mask folder emptied (2 files: "
             "Pattern1_000.rawSrc.png, Pattern1_000.algoPhp.png)") in log()
 
     # still there after MAX_SWEEPS sweeps: said so
-    monkeypatch.setattr("oriole.holo.MAX_SWEEPS", 2)
+    monkeypatch.setattr("oriole.driver.MAX_SWEEPS", 2)
     in_use["n"] = 99
     _generate(w)
     _simulate_wavefront(w)
     w.btn_generate.click()
     for _ in range(2):
-        w.cleanup["at"] -= 1
+        w.driver.cleanup.at -= 1
         w.poll()
-    assert w.cleanup is None and ("cleanup after the abort incomplete: Pattern1_000.algoPhp.png still in "
+    assert w.driver.cleanup is None and ("cleanup after the abort incomplete: Pattern1_000.algoPhp.png still in "
                                   "Wavefront's phase mask folder after 2 sweeps: the next Generate asks to sweep "
                                   "them") in log()
     assert "#FFD700" in w.btn_generate.styleSheet()
@@ -624,22 +592,22 @@ def test_loaded_mask_spot_is_ringed(window, monkeypatch):
 
     # loaded twice in a row: sent twice, as two scripts (Wavefront ignores one identical to the last)
     _load(w)
-    assert w.link.sent[-1] == w.link.sent[-2] and w.link.sids[-1] != w.link.sids[-2]
+    assert w.wf.link.sent[-1] == w.wf.link.sent[-2] and w.wf.link.sids[-1] != w.wf.link.sids[-2]
     assert log().count("SLM: Pattern2 loaded") == 3
 
     # a Load failing in Wavefront: said, no ring
-    w.link.runs = True
+    w.wf.link.runs = True
     w.btn_load_mask.click()
-    w.link.queue = [("ERROR", w.link.sids[-1], "Error: no such file")]
+    w.wf.link.queue = [("ERROR", w.wf.link.sids[-1], "Error: no such file")]
     w.poll()
     assert "Pattern2 not loaded: Wavefront's script failed (Error: no such file)" in log() and w.slm_spot is None
 
     # its file deleted since the list was made: nothing sent, the list made again
-    sent = len(w.link.sent)
+    sent = len(w.wf.link.sent)
     (w.mask_dir / "Pattern2_000.algoPhp.png").unlink()
     w.btn_load_mask.click()
     assert f"Pattern2 not loaded: {w.mask_dir / 'Pattern2_000.algoPhp.png'} not found" in log()
-    assert len(w.link.sent) == sent and [w.combo_mask.itemText(i) for i in range(w.combo_mask.count())] == ["1"]
+    assert len(w.wf.link.sent) == sent and [w.combo_mask.itemText(i) for i in range(w.combo_mask.count())] == ["1"]
 
     # a new Generate computes on the SLM: the ring goes
     w.combo_mask.setCurrentText("1")
@@ -648,7 +616,7 @@ def test_loaded_mask_spot_is_ringed(window, monkeypatch):
     w.answers["Phase mask folders not empty"] = "sweep"
     w._on_click(200.0, 200.0, False)
     w.generate()                                        # after sweeping the masks
-    assert w.jobs and len(w.view.slm_item.points()) == 0 and not w.view.slm_label.isVisible()
+    assert w.driver.jobs and len(w.view.slm_item.points()) == 0 and not w.view.slm_label.isVisible()
 
 
 def test_wavefront_field_on_the_image_and_open_folder(window, monkeypatch):
@@ -752,7 +720,7 @@ def test_settings_boxes_apply_and_save(window, tmp_path):
     other = tmp_path / "wfdIV_other"
     other.mkdir()
     w.edit_wfd_root._set(str(other))
-    assert w.config.wfd_output_dir == str(other / "GeneratedPhasemasks")
+    assert w.wf.output_dir == other / "GeneratedPhasemasks"
     assert w.lbl_output_dir.text() == str(w.mask_dir)  # the session's folder, whatever the Wavefront folder
     assert "folder not found: " + str(other / "GeneratedPhasemasks") in w.log_view.toPlainText()
     w.edit_wfd_root._set(str(other))                    # left without a change: nothing checked or said again
@@ -774,34 +742,34 @@ def test_failures_are_logged(window, monkeypatch):
     w._on_click(50.0, 50.0, False)
 
     # Wavefront never runs the script (its Tcp server not ticked): sent again (attempt 1/3, 2/3), aborted at 3/3
-    monkeypatch.setattr("oriole.holo.MASK_WAIT_S", -1)
+    monkeypatch.setattr("oriole.driver.MASK_WAIT_S", -1)
     w.generate()
     for k in (1, 2):
         w.poll()
         assert (f"did not run the Pattern1 script within -1 s (attempt {k}/3): sending it again" in log()
                 and w.btn_generate.text() == "■ STOP")
-    assert "Wavefront: computing Pattern1 (1 of 1, attempt 3/3)" in log() and len(w.link.sent) == 3
+    assert "Wavefront: computing Pattern1 (1 of 1, attempt 3/3)" in log() and len(w.wf.link.sent) == 3
     w.poll()
-    assert "(attempt 3/3): generation aborted; cleaning up in 2 s" in log() and not w.jobs
-    w.cleanup["at"] -= holo.ABORT_WAIT_S                   # 2 s later
+    assert "(attempt 3/3): generation aborted; cleaning up in 2 s" in log() and not w.driver.jobs
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S                   # 2 s later
     w.poll()
     assert ("cleaned up after the abort: Wavefront's phase mask folder emptied (0 files); Wavefront IV did not answer: "
             "tick \"Tools → Script engine → Tcp server\" in Wavefront IV") in log()
     assert w.btn_generate.isEnabled() and w.btn_generate.text() == "GENERATE PHASE MASKS"
-    w.ping()                                            # it answers again (ticked): ready to generate again
+    w.driver.ping()                                            # it answers again (ticked): ready to generate again
     w.poll()
     w.generate()
-    assert w.jobs and w.btn_generate.text() == "■ STOP"
-    w.stop_generation()
-    w.cleanup["at"] -= holo.ABORT_WAIT_S
+    assert w.driver.jobs and w.btn_generate.text() == "■ STOP"
+    w.driver.stop()
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S
     w.poll()
 
     # Wavefront not reachable: the generation is aborted at once
-    w.link.down = True
+    w.wf.link.down = True
     w.generate()
     assert ("cannot send the Pattern1 script: Wavefront IV not reachable over TCP (port 59454): refused: generation "
-            "aborted") in log() and not w.jobs and w.wf_port is False and len(w.link.sent) == 5   # 3 + the ping + 1
-    w.cleanup["at"] -= holo.ABORT_WAIT_S
+            "aborted") in log() and not w.driver.jobs and w.driver.reachable is False and len(w.wf.link.sent) == 5   # 3 + the ping + 1
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S
     w.poll()
     assert "restart Wavefront IV and generate again" in log().splitlines()[-1]
 
@@ -818,13 +786,13 @@ def test_wavefront_started_checked_and_watched(window, tmp_path, monkeypatch):
     log = w.log_view.toPlainText
     root, ini = Path(w.config.wfd_root), tmp_path / "wfdIV.ini"
     procs, started = {}, []                             # Wavefront's processes on a pretend PC
-    monkeypatch.setattr("oriole.wavefront.SUPPORTED", True)
-    monkeypatch.setattr("oriole.wavefront.INI_PATH", ini)
-    monkeypatch.setattr("oriole.wavefront.running", lambda: dict(procs))
-    monkeypatch.setattr("oriole.wavefront.window_open", lambda pid: pid in (2, 3, 4))
-    monkeypatch.setattr("oriole.wavefront.start", lambda folder: started.append(Path(folder)))
+    monkeypatch.setattr("oriole.wavefront.winproc.SUPPORTED", True)
+    monkeypatch.setattr("oriole.wavefront.wf4.program.INI_PATH", ini)
+    monkeypatch.setattr(WavefrontIV, "running", lambda self: Process(*procs["core"]) if "core" in procs else None)
+    monkeypatch.setattr(WavefrontIV, "window_open", lambda self, pid: pid in (2, 3, 4))
+    monkeypatch.setattr("oriole.wavefront.wf4.program.launch", lambda folder: started.append(Path(folder)))
     last = lambda: log().splitlines()[-1]                           # noqa: E731
-    w._watch_wavefront()
+    w.driver.watch()
     assert w.lbl_wavefront.text() == "Wavefront: not running" and w.btn_wavefront.text() == "Start"
 
     # Start: its program missing (licence); then there: in auto-load mode and saving its masks where Oriole reads them
@@ -835,18 +803,16 @@ def test_wavefront_started_checked_and_watched(window, tmp_path, monkeypatch):
     w.btn_wavefront.click()
     assert started == [root] and ("set in wfdIV.ini: scriptEngine/autoload, mainSettings/rootPath; Oriole ticks its "
                                   "Tcp server once it is ready") in log()
-    assert wavefront.read_ini("scriptEngine", "autoload", ini) == "true"
+    assert qtini.read(ini, "scriptEngine", "autoload") == "true"
     assert w.lbl_wavefront.text() == "Wavefront: starting…" and not w.btn_wavefront.isEnabled()
 
     # ready (its window open): pinged 2 s later; it answers (Tcp server ticked): green
     procs.update(launcher=(1, root), core=(2, root))
-    w._watch_wavefront()
+    w.driver.watch()
     assert w.lbl_wavefront.text() == "Wavefront: running" and w.btn_wavefront.text() == "Check"
-    assert w.wf_check.isActive() and "saves its masks in" not in log()
-    w.wf_check.stop()
-    w._first_check()                                    # what the 2 s timer does
-    w.poll()
-    assert last().endswith("Wavefront IV runs Oriole's scripts (port 59454)") and w.link.sent == [""]
+    assert w.driver.check_at is not None and "saves its masks in" not in log()
+    _first_check(w)
+    assert last().endswith("Wavefront IV runs Oriole's scripts (port 59454)") and w.wf.link.sent == [""]
     assert w.lbl_wavefront.text() == "Wavefront: TCP ✓ (port 59454)" and "#00FF00" in w.lbl_wavefront.styleSheet()
     w.set_image(np.zeros((512, 672), np.float32))
     w._on_click(336.0, 256.0, False)
@@ -855,14 +821,14 @@ def test_wavefront_started_checked_and_watched(window, tmp_path, monkeypatch):
     assert w.lbl_wavefront.text() == "Wavefront: TCP ✓ (port 59454)"
     w.btn_wavefront.click()                             # Check: pinged again
     w.poll()
-    assert last().endswith("Wavefront IV runs Oriole's scripts (port 59454)") and w.link.sent[-1] == ""
+    assert last().endswith("Wavefront IV runs Oriole's scripts (port 59454)") and w.wf.link.sent[-1] == ""
 
     # its server not reachable (e.g. its port file stale): said in red, until it is again
-    w.link.down = True
+    w.wf.link.down = True
     w.btn_wavefront.click()
     assert "Wavefront IV not reachable over TCP (port 59454)" in last()
     assert w.lbl_wavefront.text() == "Wavefront: TCP server not reachable"
-    w.link.down = False
+    w.wf.link.down = False
     w.btn_wavefront.click()
     w.poll()
     assert w.lbl_wavefront.text() == "Wavefront: TCP ✓ (port 59454)"
@@ -870,90 +836,88 @@ def test_wavefront_started_checked_and_watched(window, tmp_path, monkeypatch):
     # started again, Tcp server not ticked: the ping not answered, Oriole ticks it with a script in its script folder
     (root / "script").mkdir()
     procs.update(core=(3, root))
-    w.link.runs = False
-    w._watch_wavefront()
-    assert w.wf_answers is None and w.lbl_wavefront.text() == "Wavefront: running"
-    w.wf_check.stop()
-    w._first_check()
-    w.waiting["sent"] -= tcplink.PING_WAIT_S
+    w.wf.link.runs = False
+    w.driver.watch()
+    assert w.driver.runs_scripts is None and w.lbl_wavefront.text() == "Wavefront: running"
+    _first_check(w)
+    w.driver.waiting.sent -= driver.PING_WAIT_S
     w.poll()
     assert "Oriole ticks its Tcp server (a script dropped in its script folder)" in last()
     assert w.lbl_wavefront.text() == "Wavefront: ticking its Tcp server…"
     assert "tcpServerQckx" in (root / "script" / "test.js").read_text() and (root / "script" / "zdone.js").exists()
     for name in ("test.js", "zdone.js"):                # Wavefront (in auto-load mode) takes it and runs it
         (root / "script" / name).unlink()
-    w.link.runs = True                                  # ticked: it answers, over TCP
-    w.link.answer(w.waiting["sid"])
+    w.wf.link.runs = True                                  # ticked: it answers, over TCP
+    w.wf.link.answer(w.driver.waiting.sid)
     w.poll()
     assert last().endswith("Tcp server ticked by Oriole: Wavefront IV runs Oriole's scripts (port 59454)")
     assert w.lbl_wavefront.text() == "Wavefront: TCP ✓ (port 59454)"
 
     # started again, not in auto-load mode: the script not taken, taken back; pinged until ticked by hand
     procs.update(core=(4, root))
-    w.link.runs = False
-    w._watch_wavefront()
-    w.wf_check.stop()
-    w._first_check()
-    w.waiting["sent"] -= tcplink.PING_WAIT_S
+    w.wf.link.runs = False
+    w.driver.watch()
+    _first_check(w)
+    w.driver.waiting.sent -= driver.PING_WAIT_S
     w.poll()
-    w.waiting["sent"] -= tcplink.TICK_WAIT_S
+    w.driver.waiting.sent -= driver.TICK_WAIT_S
     w.poll()
     assert not any((root / "script").iterdir())         # the script folder as it was
     assert ("Oriole could not tick Wavefront IV's Tcp server: it did not take the script dropped in its script folder "
             "(not in auto-load mode). tick") in last()
     assert w.lbl_wavefront.text() == "Wavefront: no answer (tick Tcp server)"
     w.generate()
-    assert "Wavefront IV does not run Oriole's scripts: tick" in last() and not w.jobs
-    pings = len(w.link.sent)
-    w._watch_wavefront()                                # not again so soon
-    w.last_ping -= tcplink.PING_EVERY_S
-    w._watch_wavefront()                                # every PING_EVERY_S
-    assert len(w.link.sent) == pings + 1 and w.link.sent[-1] == ""
-    w.link.runs = True                                  # ticked by hand
-    w.link.answer(w.waiting["sid"])
+    assert "Wavefront IV does not run Oriole's scripts: tick" in last() and not w.driver.jobs
+    pings = len(w.wf.link.sent)
+    w.driver.watch()                                # not again so soon
+    w.driver.last_ping -= driver.PING_EVERY_S
+    w.driver.watch()                                # every PING_EVERY_S
+    assert len(w.wf.link.sent) == pings + 1 and w.wf.link.sent[-1] == ""
+    w.wf.link.runs = True                                  # ticked by hand
+    w.wf.link.answer(w.driver.waiting.sid)
     w.poll()
     assert w.lbl_wavefront.text() == "Wavefront: TCP ✓ (port 59454)"
 
     # closed: forgotten (its next start has another port and another tick); Generate and Load say so at once
     procs.clear()
-    w._watch_wavefront()
-    assert w.wf_port is None and w.wf_answers is None and w.lbl_wavefront.text() == "Wavefront: not running"
+    w.driver.watch()
+    assert w.driver.port is None and w.driver.runs_scripts is None and w.lbl_wavefront.text() == "Wavefront: not running"
     w._on_click(100.0, 100.0, False)
     w.generate()
-    assert "Wavefront IV is not running: press Start" in log().splitlines()[-1] and not w.jobs
+    assert "Wavefront IV is not running: press Start" in log().splitlines()[-1] and not w.driver.jobs
 
     # running from another install: said once, Generate refused
     other = tmp_path / "wfdIV_old"
     procs.update(core=(2, other))
-    w._watch_wavefront()
-    w._watch_wavefront()
+    w.driver.watch()
+    w.driver.watch()
     assert log().count(f"Wavefront IV runs from {other}, not from the Wavefront folder") == 1
-    assert "another install" in w.lbl_wavefront.text() and not w.wf_check.isActive()
+    assert "another install" in w.lbl_wavefront.text() and w.driver.check_at is None
     w.generate()
-    assert log().count(f"Wavefront IV runs from {other}") == 2 and not w.jobs
+    assert log().count(f"Wavefront IV runs from {other}") == 2 and not w.driver.jobs
 
     # started by hand (end of a reinstall): it still saves its masks in the old install
     procs.clear()
-    w._watch_wavefront()
+    w.driver.watch()
     procs.update(core=(2, root))
-    wavefront.write_ini({("mainSettings", "rootPath"): str(other / "GeneratedPhasemasks")}, ini)
-    w._watch_wavefront()
-    assert (f"Wavefront IV saves its masks in {other / 'GeneratedPhasemasks'}, not in {w.config.wfd_output_dir}: "
+    qtini.write(ini, {("mainSettings", "rootPath"): str(other / "GeneratedPhasemasks")})
+    w.driver.watch()
+    assert (f"Wavefront IV saves its masks in {other / 'GeneratedPhasemasks'}, not in {w.wf.output_dir}: "
             f"close it and press Start") in log()
-    sent = len(w.link.sent)
+    sent = len(w.wf.link.sent)
     w.generate()                                        # it would wait for masks saved elsewhere: nothing sent
     assert log().count(f"Wavefront IV saves its masks in {other / 'GeneratedPhasemasks'}") == 2
-    assert not w.jobs and len(w.link.sent) == sent
+    assert not w.driver.jobs and len(w.wf.link.sent) == sent
     _load(w)                                            # a Load names its file: wherever Wavefront saves
-    assert "SLM: Pattern1 loaded" in last() and len(w.link.sent) == sent + 1
+    assert "SLM: Pattern1 loaded" in last() and len(w.wf.link.sent) == sent + 1
 
     # started but its program never runs: the licence
     procs.clear()
-    w._watch_wavefront()
+    w.driver.watch()
     procs.update(launcher=(1, root))
     w.btn_wavefront.click()
-    w.wf_started -= 30
-    w._watch_wavefront()
+    w.driver.started -= 30
+    w.driver.watch()
     assert "Wavefront IV did not start (see its own message): the licence expired?" in log()
 
     # Oriole opening starts it (setting kept in the config)
@@ -1064,9 +1028,9 @@ def test_micro_manager_snap_and_live(window, monkeypatch):
 
 
 def test_internal_errors_and_unreadable_settings_are_logged(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr("oriole.wavefront.SUPPORTED", False)
-    monkeypatch.setattr("oriole.gui.LOG_PATH", tmp_path / "oriole.log")
-    monkeypatch.setattr("oriole.gui.JOURNAL_MAX_BYTES", 100)
+    monkeypatch.setattr("oriole.wavefront.winproc.SUPPORTED", False)
+    monkeypatch.setattr("oriole.journal.ERRORS_PATH", tmp_path / "oriole.log")
+    monkeypatch.setattr("oriole.journal.MAX_BYTES", 100)
     journal = tmp_path / "journal.log"                  # where the fake_link fixture puts it
     journal.write_text("x" * 101)                       # grown too big: kept aside, started again
     cfg = Config(wfd_root=str(tmp_path), start_wavefront=False, load_error="settings file x unreadable")
@@ -1090,7 +1054,7 @@ def test_internal_errors_and_unreadable_settings_are_logged(qapp, tmp_path, monk
 def test_brooms_delete_only_wavefront_and_oriole_files(window):
     w = window
     log = w.log_view.toPlainText
-    out_dir, masks = Path(w.config.wfd_output_dir), w.mask_dir
+    out_dir, masks = Path(w.wf.output_dir), w.mask_dir
     notes, mine, sub = masks / "notes.txt", out_dir / "mine.txt", masks / "kept"
     for f in (notes, mine):
         f.write_text("mine")
@@ -1109,7 +1073,7 @@ def test_brooms_delete_only_wavefront_and_oriole_files(window):
     w.generate()                                            # nothing of Wavefront's left: no question asked
     (out_dir / "Pattern1_000.algoPhp.png").write_bytes(b"png")
     w.btn_generate.click()                                  # STOP
-    w.cleanup["at"] -= holo.ABORT_WAIT_S
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S
     w.poll()
     assert ("cleaned up after the abort: Wavefront's phase mask folder emptied (1 file: Pattern1_000.algoPhp.png)"
             in log()) and "left alone (not Oriole's or Wavefront's): mine.txt" in log()
@@ -1118,21 +1082,20 @@ def test_brooms_delete_only_wavefront_and_oriole_files(window):
     # no longer a Wavefront install (no wfdIV.exe): its folder is never swept, nothing generated
     (Path(w.config.wfd_root) / "wfdIV.exe").unlink()
     w.generate()
-    assert f"not generating: {out_dir} is not in a Wavefront install" in log().splitlines()[-1] and not w.jobs
-    assert len(w.link.sent) == 1
+    assert f"not generating: {out_dir} is not in a Wavefront install" in log().splitlines()[-1] and not w.driver.jobs
+    assert len(w.wf.link.sent) == 1
 
 
 def test_tcp_version_session_phase_mask_folder(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr("oriole.wavefront.SUPPORTED", False)
+    monkeypatch.setattr("oriole.wavefront.winproc.SUPPORTED", False)
     picked = {"folder": ""}                             # what the folder dialog gives: "" is Cancel
     monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
                         staticmethod(lambda parent, title, start: picked.setdefault("start", start) and
                                      picked["folder"]))
     cfg = Config(wfd_root=str(tmp_path / "wfd"), start_wavefront=False, experiment_drive=str(tmp_path))
-    os.makedirs(cfg.wfd_output_dir)
+    os.makedirs(tmp_path / "wfd" / "GeneratedPhasemasks")
     (tmp_path / "wfd" / "wfdIV.exe").write_bytes(b"")
     w = MainWindow(cfg, config_path=tmp_path / "cfg.json")
-    w.tcp_ticked = True                                 # Tcp server ticked, said (that question: in another test)
     log = w.log_view.toPlainText
     assert w.windowTitle() == "Oriole TCP"
     actions = w.wavefront_actions
@@ -1153,16 +1116,16 @@ def test_tcp_version_session_phase_mask_folder(qapp, tmp_path, monkeypatch):
     w.set_image(np.zeros((512, 672), np.float32))
     w._on_click(100.0, 100.0, False)
     w.generate()
-    assert picked["start"] == str(tmp_path) and w.mask_dir is None and not w.jobs
+    assert picked["start"] == str(tmp_path) and w.mask_dir is None and not w.driver.jobs
     assert "no phase mask folder chosen: nothing generated" in log()
 
     # chosen: the generation goes on into it
     (tmp_path / "exp").mkdir()
     picked["folder"] = str(tmp_path / "exp")
     w.generate()
-    assert w.mask_dir == tmp_path / "exp" / "Phasemasks" and w.jobs and w.btn_generate.text() == "■ STOP"
-    w.stop_generation()
-    w.cleanup["at"] -= holo.ABORT_WAIT_S
+    assert w.mask_dir == tmp_path / "exp" / "Phasemasks" and w.driver.jobs and w.btn_generate.text() == "■ STOP"
+    w.driver.stop()
+    w.driver.cleanup.at -= driver.ABORT_WAIT_S
     w.poll()
 
     # a folder already named Phasemasks is used as it is; its masks are listed, and Generate turns yellow
@@ -1173,4 +1136,34 @@ def test_tcp_version_session_phase_mask_folder(qapp, tmp_path, monkeypatch):
     w.btn_choose_masks.click()
     assert w.mask_dir == existing and "(already 1 mask there)" in log() and w.combo_mask.currentText() == "3"
     assert w.btn_sweep_masks.isEnabled() and "#FFD700" in w.btn_generate.styleSheet()
+    w.close()
+
+
+def test_another_wavefront_chosen(qapp, tmp_path, monkeypatch):
+    """A second version ready (as Wavefront V will be): chosen in the Wavefront menu, the window and the driver follow
+    it, from its own install folder; not while one of Oriole's scripts runs."""
+    from tests.test_driver import Pretend
+
+    class Other(Pretend):
+        KEY, NAME, ROOT_KEY, ROOT_TIP = "V", "Wavefront T", "wfd5_root", "the Wavefront T install"
+    monkeypatch.setattr("oriole.wavefront.winproc.SUPPORTED", False)
+    monkeypatch.setitem(wavefront.VERSIONS, "V", Other)
+    cfg = Config(wfd_root=str(tmp_path / "wfd"), wfd5_root=str(tmp_path / "wfdT"), start_wavefront=False)
+    w = MainWindow(cfg, config_path=tmp_path / "cfg.json")
+    log = w.log_view.toPlainText
+    assert w.wf.KEY == "IV" and w.wavefront_actions["V"].isEnabled() and not w.btn_reinstall_help.isHidden()
+    w.wf.link.runs = False                              # a Load not answered yet: not now
+    w.driver.waiting = driver.Waiting("load", 1, 0.0)
+    w.wavefront_actions["V"].trigger()
+    assert w.wf.KEY == "IV" and w.wavefront_actions["IV"].isChecked() and "not now" in log().splitlines()[-1]
+    w.driver.waiting = None
+    w.wavefront_actions["V"].trigger()
+    assert isinstance(w.wf, Other) and w.driver.wf is w.wf and log().splitlines()[-1].endswith("Wavefront T chosen")
+    assert w.edit_wfd_root.edit.text() == str(tmp_path / "wfdT") and w.btn_reinstall_help.isHidden()
+    assert json.loads((tmp_path / "cfg.json").read_text())["wavefront"] == "V"
+    assert w.driver.ready and w.lbl_wavefront.text() == "Wavefront: running" and w.wf_timer.isActive()
+    w.edit_wfd_root._set(str(tmp_path / "wfdT2"))      # its folder, not Wavefront IV's
+    assert (w.config.wfd5_root, w.config.wfd_root) == (str(tmp_path / "wfdT2"), str(tmp_path / "wfd"))
+    w.show_help()
+    assert "Wavefront T" in w.dialogs["Oriole help"].findChild(QtWidgets.QTextBrowser).toPlainText()
     w.close()

@@ -6,8 +6,9 @@ import time
 
 import pytest
 
-from oriole.tcplink import (TICK_JS, LinkError, Wavefront4Link, frame, parse_answer, read_answers, server_port,
-                            wrap)
+from oriole.wavefront import LinkError
+from oriole.wavefront.wf4.link import Wavefront4Link, frame, parse_answer, read_answers, server_port, wrap
+from oriole.wavefront.wf4.scripts import TICK_JS
 
 
 def _until(condition, timeout=2.0):

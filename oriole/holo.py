@@ -1,7 +1,9 @@
-"""Holographic (SLM) stimulation through Wavefront IV: its scripts (sent over TCP, tcplink), its mask files.
+"""Holographic (SLM) stimulation: Wavefront's field on the image, the phase mask files and folders, whatever the
+Wavefront computing them (wavefront).
 
-One phase mask is computed and saved per spot (DHgui GeneratePhaseMasks); a saved mask is shown with Plerion's
-loadProfile script.
+One phase mask is computed and saved per spot (DHgui GeneratePhaseMasks), under DHgui's names (what Plerion counts);
+the masks of a session are moved into its Phasemasks folder, with Pattern_spots.json saying which spot each one is.
+Folders are swept only through sweep(), which deletes Wavefront's and Oriole's files and nothing else.
 """
 from __future__ import annotations
 
@@ -15,59 +17,27 @@ from pathlib import Path
 
 import numpy as np
 
+from . import wavefront
 from .calibration import Calibration
 from .images import load_gray
+from .text import names
 
 PREFIX = "Pattern"                   # DHgui names the mask of spot n Pattern<n> (what Plerion counts)
 MASK_SUFFIX = "_000.algoPhp.png"     # Wavefront saves profile <name> as <name>_000.algoPhp.png (+ siblings)
 SRC_SUFFIX = "_000.rawSrc.png"       # ... and the pattern it drew for it as <name>_000.rawSrc.png
 RECORD_NAME = f"{PREFIX}_spots.json"
-LIST_IDS = 500                       # pattern IDs 0..LIST_IDS deleted to empty Wavefront's list (0.7 ms each)
-MASK_WAIT_S = 10.0                  # a mask's script not answered this long after it was sent: sent again
-MAX_ATTEMPTS = 3                     # sends of the same mask before giving up
-SAVE_WAIT_S = 3.0                   # its script answered, its mask file still not there this long after: not saved
-# Wavefront's field as it draws it, in µm around its (0, 0) (measured on its display, rig wfdIV_20261022): its
-# 576 px canvas, a square; its diffraction efficiency circles, by %; a cross at the centre
+# Wavefront's field as it draws it, in µm around its (0, 0) (measured on Wavefront IV's display, rig wfdIV_20261022):
+# its 576 px canvas, a square; its diffraction efficiency circles, by %; a cross at the centre
 FIELD_HALF_UM = 187.8
 EFFICIENCY_RADII_UM = {90: 47.0, 80: 68.4, 70: 86.3, 60: 103.0, 50: 119.6, 40: 137.0, 30: 156.2, 20: 179.0}
 CROSS_HALF_UM = 18.0
-MAX_SWEEPS = 10                     # sweeps of Wavefront's phase mask folder after an abort, while a file is left
-STORE_SETTLE_S = 1.0                # masks moved to the session folder this long after the last one is saved
-STORE_WAIT_S = 10.0                 # ... and again while one of their files is in use, this long at most
-ABORT_WAIT_S = 2.0                 # after an abort Wavefront may still be computing: sweep only after this long
 
 
 def mask_name(n: int) -> str:
     return f"{PREFIX}{n}"
 
 
-# ----------------------------------------------------------------------------- scripts
-# Wavefront's pattern (profile) list, as tried on the rig: a computed or loaded pattern takes the lowest free ID
-# (the number shown in the list); saveProfile(0) saves it only when that is 0, and deleteProfile(n) deletes the
-# pattern of ID n (not the n-th one; an ID not there does nothing). DHgui's scripts end with deleteProfile(0), so
-# one pattern left in the list (made by hand, loaded, a mask not saved) makes every following mask take ID 1 or
-# more and none is saved. There is no script command to empty the list: every ID is deleted, first thing.
-EMPTY_LIST = f"for (var id = 0; id <= {LIST_IDS}; id++) {{ deleteProfile(id); }}"
-
-
-def mask_script(profile: str, x_um: float, y_um: float, diameter_um: float) -> str:
-    """Compute and save the phase mask of one spot at full power (DHgui GeneratePhaseMasks), Wavefront's pattern
-    list emptied first so that the spot's pattern is ID 0, the one saveProfile(0) saves."""
-    lines = [EMPTY_LIST, "cleanAllBlob();", "selectTool(2);", f'setProfileName("{profile}");', "selectTool(2);",
-             "setIntensity(1);", f"drawSpot({x_um:.4f},{y_um:.4f},{diameter_um:.4f});", "proceedPhp();",
-             "var date = new Date();", "var curDate = null;",      # DHgui waits 1 s before saving
-             "do { curDate = new Date(); }", "while(curDate-date < 1000);",
-             "saveProfile(0);", "deleteProfile(0);"]
-    return "\n".join(lines) + "\n"
-
-
-def load_script(png_path) -> str:
-    """Show a saved phase mask on the SLM (Plerion modules/slm.py), Wavefront's pattern list emptied first: the
-    loaded mask is then its only pattern, ID 0."""
-    escaped = str(png_path).replace("\\", "\\\\")
-    return f'{EMPTY_LIST}\ncleanAllBlob();\nloadProfile("{escaped}", 2);\n'
-
-
+# ----------------------------------------------------------------------------- Wavefront's field
 def field_fit(x_um: float, y_um: float, diameter_um: float) -> str:
     """Where a spot falls in Wavefront's square: "in", "partly" (cut by its edge) or "out"."""
     far, r = max(abs(x_um), abs(y_um)), diameter_um / 2
@@ -112,29 +82,42 @@ class UnsafeSweep(RuntimeError):
 
 
 SESSION_FOLDER = "Phasemasks"       # made inside the folder chosen for the experiment: the masks of the session
-INSTALL_MARK = "wfdIV.exe"          # Wavefront's folders lie in its install, next to its launcher
-# The only folders a sweep may touch, by name, and the only files it may delete there: what Wavefront and Oriole
-# write. Wavefront's own folder must lie in its install; Phasemasks is the session folder Oriole made.
 MASK_FILES = re.compile(rf"^({PREFIX}\d+_000\.[\w.]+|{re.escape(RECORD_NAME)})$")
-SWEEPABLE = {"generatedphasemasks": (MASK_FILES, True), SESSION_FOLDER.lower(): (MASK_FILES, False)}
+
+
+def _sweepable() -> dict[str, list[str | None]]:
+    """The only folders a sweep may touch, by lower-case name (the only files it may delete there: MASK_FILES, what
+    Wavefront and Oriole write): each Wavefront's own folder, which must lie in its install (its launcher next to it),
+    and the session folder (None: anywhere)."""
+    folders: dict[str, list[str | None]] = {}
+    for v in wavefront.VERSIONS.values():
+        if v.OUTPUT_FOLDER and v.LAUNCHER:
+            folders.setdefault(v.OUTPUT_FOLDER.lower(), []).append(v.LAUNCHER)
+    folders[SESSION_FOLDER.lower()] = [None]
+    return folders
+
+
+SWEEPABLE = _sweepable()
+_FOLDER_NAMES = " or ".join(dict.fromkeys([v.OUTPUT_FOLDER for v in wavefront.VERSIONS.values() if v.OUTPUT_FOLDER]
+                                          + [SESSION_FOLDER]))
 
 
 def sweep_rule(folder) -> re.Pattern:
     """The files a sweep may delete in ``folder``. UnsafeSweep unless ``folder`` is an existing GeneratedPhasemasks
-    folder of a Wavefront install, or a Phasemasks folder, and not a drive root nor a link."""
+    folder of a Wavefront install (or another Wavefront's), or a Phasemasks folder, and not a drive root nor a link."""
     p = Path(folder)
-    rule, in_install = SWEEPABLE.get(p.name.lower(), (None, False))
+    launchers = SWEEPABLE.get(p.name.lower())
     if not p.is_dir():
         raise UnsafeSweep(f"{p} is not an existing folder")
-    if rule is None:
-        raise UnsafeSweep(f"{p} is not a GeneratedPhasemasks or {SESSION_FOLDER} folder")
+    if launchers is None:
+        raise UnsafeSweep(f"{p} is not a {_FOLDER_NAMES} folder")
     if os.path.ismount(p) or p.parent == p:
         raise UnsafeSweep(f"{p} is a drive root")
     if p.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(p):
         raise UnsafeSweep(f"{p} is a link to another folder")
-    if in_install and not (p.parent / INSTALL_MARK).is_file():
-        raise UnsafeSweep(f"{p} is not in a Wavefront install (no {INSTALL_MARK} next to it)")
-    return rule
+    if None not in launchers and not any((p.parent / name).is_file() for name in launchers):
+        raise UnsafeSweep(f"{p} is not in a Wavefront install (no {' or '.join(launchers)} next to it)")
+    return MASK_FILES
 
 
 def _plain_files(folder) -> list[Path]:
@@ -175,6 +158,19 @@ def sweep(*folders) -> Swept:
             except OSError:
                 pass
     done.left = [p for folder, rule in rules for p in _plain_files(folder) if rule.match(p.name)]
+    return done
+
+
+def sweep_logged(log, *folders, report: bool = True) -> Swept | None:
+    """sweep, said in the log ``log(text, level)``: a refused folder (nothing deleted) in red, and None; ``report``:
+    the files left alone (not Wavefront's nor Oriole's) too."""
+    try:
+        done = sweep(*folders)
+    except UnsafeSweep as e:
+        log(f"refused to sweep: {e}; nothing deleted", "error")
+        return None
+    if done.foreign and report:
+        log(f"left alone (not Oriole's or Wavefront's): {names(done.foreign)}", "warn")
     return done
 
 
