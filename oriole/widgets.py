@@ -1,4 +1,5 @@
-"""Widgets of the window: the image with its spots and Wavefront's field, the calibration box, small factories."""
+"""Widgets of the window: the image with its spots and Wavefront's field, the calibration box, the Wavefront switch,
+small factories."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,8 +8,10 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .calibration import EPI_SIZE, Calibration
-from .theme import ACCENT, ACTION_STYLE, CROSS, INNER_CIRCLE, NO_GO, OUTER_CIRCLE, PANEL_BG, SLM_RING, SPOT
+from .calibration import DECIMALS, EPI_SIZE, Calibration
+from .camera import Look
+from .theme import (ACCENT, ACTION_STYLE, BTN, CROSS, DIM, INNER_CIRCLE, NO_GO, OUTER_CIRCLE, PANEL_BG, SLM_RING, SPOT,
+                    TEXT)
 
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
 
@@ -143,8 +146,9 @@ class CalibrationBox(QtWidgets.QGroupBox):
     """X, Y, rotation, stretch X, stretch Y, typed by hand."""
 
     changed = QtCore.pyqtSignal()
-    FIELDS = (("x_um", "X", " µm", 2, 0.5), ("y_um", "Y", " µm", 2, 0.5), ("rot_deg", "rotation", " °", 2, 0.5),
-              ("stretch_x", "stretch X", " µm/px", 4, 0.005), ("stretch_y", "stretch Y", " µm/px", 4, 0.005))
+    FIELDS = tuple((key, label, suffix, DECIMALS[key], step) for key, label, suffix, step in (
+        ("x_um", "X", " µm", 0.5), ("y_um", "Y", " µm", 0.5), ("rot_deg", "rotation", " °", 0.5),
+        ("stretch_x", "stretch X", " µm/px", 0.005), ("stretch_y", "stretch Y", " µm/px", 0.005)))
 
     def __init__(self, cal: Calibration, parent=None):
         super().__init__("Calibration", parent)
@@ -158,6 +162,14 @@ class CalibrationBox(QtWidgets.QGroupBox):
 
     def calibration(self) -> Calibration:
         return Calibration(**{k: sp.value() for k, sp in self.spins.items()})
+
+    def set_calibration(self, cal: Calibration):
+        """Type ``cal`` in, as by hand: ``changed`` once."""
+        for key, sp in self.spins.items():
+            sp.blockSignals(True)
+            sp.setValue(getattr(cal, key))
+            sp.blockSignals(False)
+        self.changed.emit()
 
 
 class ClickViewBox(pg.ViewBox):
@@ -191,10 +203,11 @@ class ClickViewBox(pg.ViewBox):
 
 
 class ImageView(pg.GraphicsLayoutWidget):
-    """Grey image with fixed auto contrast (no histogram: power is always 100 %), numbered spots, the ring of the
+    """Grey image with Micro-Manager's contrast (no histogram: power is always 100 %), numbered spots, the ring of the
     spot on the SLM and Wavefront's field."""
 
     mouseMoved = QtCore.pyqtSignal(float, float)
+    slmClicked = QtCore.pyqtSignal()                    # a left click inside the SLM ring
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -220,25 +233,39 @@ class ImageView(pg.GraphicsLayoutWidget):
         self.vb.addItem(self.spot_item)
         self.slm_item = pg.ScatterPlotItem(pxMode=False, symbol="o", pen=pg.mkPen(SLM_RING, width=3),
                                            brush=pg.mkBrush(None))
+        # pyqtgraph gives a scatter item every left click inside its points, whatever its accepted buttons: the
+        # ring takes them (said: slmClicked) rather than swallowing them silently
+        self.slm_item.setAcceptedMouseButtons(QtCore.Qt.MouseButton.LeftButton)
+        self.slm_item.sigClicked.connect(lambda *_: self.slmClicked.emit())
         self.slm_label = pg.TextItem("SLM", color=SLM_RING, anchor=(0.5, 0.0))
         self.slm_label.setFont(QtGui.QFont("Segoe UI", 10, QtGui.QFont.Weight.Bold))
+        self.slm_label.setAcceptedMouseButtons(NO_MOUSE)
         for item in (self.slm_item, self.slm_label):
-            item.setAcceptedMouseButtons(NO_MOUSE)
             item.setZValue(10)                          # above the spots, below their numbers
             self.vb.addItem(item)
         self.slm_label.hide()
         self.labels: list[pg.TextItem] = []
         self.scene().sigMouseMoved.connect(self._on_mouse)
 
-    def set_image(self, image: np.ndarray, fit: bool = True):
-        """Show ``image`` with contrast from its own 1-99.7 % percentiles; ``fit`` the view to it (a new size)."""
-        lo, hi = np.percentile(image, [1, 99.7])
-        self.image_item.setImage(image, levels=(lo, hi if hi > lo else lo + 1))
+    def set_image(self, image: np.ndarray, fit: bool = True, look: Look | None = None):
+        """Show ``image`` as Micro-Manager's window shows its own (``look``; none: stretched from its darkest to its
+        brightest pixel, as an image loaded from a file): black and white at its darkest and brightest pixels (but the
+        part Micro-Manager leaves out at each end) or at the range set in Micro-Manager, then its gamma. ``fit`` the
+        view to it (a new size)."""
+        look = look or Look()
+        if not look.stretch:
+            lo, hi = look.low, look.high
+        elif look.ignored > 0:
+            lo, hi = np.percentile(image, [look.ignored, 100 - look.ignored])
+        else:
+            lo, hi = float(image.min()), float(image.max())
+        lut = None if look.gamma == 1 else (np.linspace(0, 1, 256) ** look.gamma * 255).astype(np.uint8)
+        self.image_item.setImage(image, levels=(lo, hi if hi > lo else lo + 1), lut=lut)
         if fit:
             self.vb.autoRange(items=[self.image_item])
 
     def show_placeholder(self):
-        self.image_item.setImage(camera_target(), levels=(0, 255))
+        self.image_item.setImage(camera_target(), levels=(0, 255), lut=None)
         self.vb.autoRange(items=[self.image_item])
 
     def set_field(self, lines):
@@ -297,6 +324,50 @@ class ImageView(pg.GraphicsLayoutWidget):
         if self.vb.sceneBoundingRect().contains(pos):
             p = self.vb.mapSceneToView(pos)
             self.mouseMoved.emit(p.x(), p.y())
+
+
+class Switch(QtWidgets.QWidget):
+    """A few choices side by side, one on ({key: text}): a click on another emits ``chosen`` and changes nothing; the
+    window switches (set_current) or not. A key in ``disabled`` is shown, not clickable (``disabled[key]``: why)."""
+
+    chosen = QtCore.pyqtSignal(str)
+
+    def __init__(self, choices: dict[str, str], current: str, colour: str, disabled: dict[str, str] | None = None,
+                 parent=None):
+        super().__init__(parent)
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        self.buttons: dict[str, QtWidgets.QPushButton] = {}
+        group = QtWidgets.QButtonGroup(self)
+        last = len(choices) - 1
+        for k, (key, text) in enumerate(choices.items()):
+            btn = QtWidgets.QPushButton(text)
+            btn.setCheckable(True)
+            corners = (("border-top-left-radius: 4px; border-bottom-left-radius: 4px;" if k == 0 else "") +
+                       ("border-top-right-radius: 4px; border-bottom-right-radius: 4px;" if k == last else ""))
+            btn.setStyleSheet(f"QPushButton {{ background: {BTN}; color: {TEXT}; border: 1px solid #333; "
+                              f"border-radius: 0; {corners} padding: 6px; }}"
+                              f" QPushButton:checked {{ background: {colour}; color: white; font-weight: bold; }}"
+                              f" QPushButton:disabled {{ color: {DIM}; }}")
+            why = (disabled or {}).get(key)
+            btn.setEnabled(why is None)
+            btn.setToolTip(why or "")
+            btn.clicked.connect(lambda _=False, k=key: self._clicked(k))
+            group.addButton(btn)
+            row.addWidget(btn, stretch=1)
+            self.buttons[key] = btn
+        self.current = ""
+        self.set_current(current)
+
+    def set_current(self, key: str):
+        self.current = key
+        self.buttons[key].setChecked(True)
+
+    def _clicked(self, key: str):
+        if key != self.current:
+            self.buttons[self.current].setChecked(True)     # on until the window switches
+            self.chosen.emit(key)
 
 
 class FolderEdit(QtWidgets.QWidget):

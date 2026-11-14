@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from . import camera, holo, journal, visual, wavefront
+from . import autocal, camera, holo, journal, visual, wavefront
 from .calibration import EPI_SIZE
 from .config import DEFAULT_CONFIG_PATH, Config
 from .driver import Driver
@@ -26,8 +26,8 @@ from .shutter import Shutter, ShutterError
 from .text import names, plural
 from .theme import (ACTION_STYLE, BLOCKED_STYLE, BTN, DIM, HOLO_COLOUR, IMAGE_COLOUR, LOG_COLOURS, PANEL_BG,
                     STOP_STYLE, TEXT, VISUAL_COLOUR, WARN, apply_dark_theme)
-from .widgets import (CalibrationBox, FolderEdit, ImageView, action_button, button, card, help_button, icon_button,
-                      spin_box, title_label)
+from .widgets import (CalibrationBox, FolderEdit, ImageView, Switch, action_button, button, card, help_button,
+                      icon_button, spin_box, title_label)
 
 TITLE = "Oriole TCP"        # this version (branch tcp): a Wavefront menu, the session's phase mask folder
 TONES = {"dim": DIM, "warn": WARN, "error": LOG_COLOURS["error"], "ok": LOG_COLOURS["info"]}    # driver.status()
@@ -40,6 +40,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config_path = config_path
         self.image: np.ndarray | None = None
         self.image_source = ""
+        self.mm_look: camera.Look | None = None         # how Micro-Manager's window shows its images (camera.Feed)
         self.frames_wanted = True                       # False after Reset, until Snap, Update or Live
         self.spots: list[tuple[float, float]] = []      # camera px
         self.undo_stack: list[list[tuple[float, float]]] = []
@@ -47,13 +48,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dialogs: dict[str, QtWidgets.QDialog] = {}   # help pages, by title
         self.last_spot_bin: Path | None = None
         self.slm_spot: dict | None = None               # where the mask loaded on the SLM was clicked
+        self.calibration_put_back = (False, False)      # what a calibration changed: shutter opened, Live switched on
         self.shutter = Shutter(config.nidaq_device, config.shutter_ao)
         self.mask_dir: Path | None = None               # this session's Phasemasks folder, chosen at every start
-        self.wf = self._new_wavefront(config.wavefront)
-        config.wavefront = self.wf.KEY                  # a version not ready yet: the default one until it is
-        self.driver = Driver(self.wf, self)
+        self.wavefronts = {key: cls(getattr(config, cls.ROOT_KEY)) for key, cls in wavefront.VERSIONS.items()}
+        self.wf = self.wavefronts[wavefront.version(config.wavefront).KEY]     # the last one used (if ready)
+        config.wavefront = self.wf.KEY
+        self.driver = Driver(self.wf, self, [w for w in self.wavefronts.values() if w is not self.wf])
         self.feed = camera.Feed(parent=self)
         self.feed.frame.connect(self._on_frame)
+        self.feed.look.connect(self._on_look)
         self.feed.note.connect(self.log)
         self.feed.ended.connect(self._on_camera_ended)
         self.timer = QtCore.QTimer(self)                # the driver's poll, while it has something to do
@@ -74,17 +78,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.wf.supported:
             self.driver.watch()
             self.wf_timer.start()
-            if config.start_wavefront and self.driver.folder is None:
+            other = self.driver.other
+            if other is not None and self.driver.folder is None:
+                QtCore.QTimer.singleShot(0, lambda: self._other_running_at_start(other))
+            elif config.start_wavefront and self.driver.folder is None:
                 QtCore.QTimer.singleShot(0, self.driver.start)
-
-    def _new_wavefront(self, key: str) -> wavefront.Wavefront:
-        """The Wavefront of ``key`` (wavefront.version), in its install folder from the config."""
-        cls = wavefront.version(key)
-        return cls(getattr(self.config, cls.ROOT_KEY))
 
     # ------------------------------------------------------------------ layout
     def _build(self):
-        self._build_menu()
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
         root = QtWidgets.QVBoxLayout(central)
@@ -105,39 +106,73 @@ class MainWindow(QtWidgets.QMainWindow):
         self.watcher.directoryChanged.connect(lambda _: self.refresh_masks())
         self._watch_folders()
 
-    def _build_menu(self):
-        """Wavefront: which one Oriole drives over TCP (wavefront.VERSIONS; one not ready yet listed, disabled)."""
-        menu = self.menuBar().addMenu("Wavefront")
-        group = QtGui.QActionGroup(self)
-        self.wavefront_actions = {}
-        for key, cls in wavefront.VERSIONS.items():
-            action = QtGui.QAction(f"{cls.NAME} (TCP)" + ("" if cls.READY else ": not ready yet"), self, checkable=True)
-            action.setChecked(key == self.wf.KEY)
-            action.setEnabled(cls.READY)
-            action.triggered.connect(lambda _=False, k=key: self._on_wavefront_choice(k))
-            group.addAction(action)
-            menu.addAction(action)
-            self.wavefront_actions[key] = action
-
-    def _on_wavefront_choice(self, key: str):
-        """Drive another Wavefront: only while none of Oriole's scripts runs; nothing of the last one kept."""
-        if key == self.wf.KEY:
+    def _on_wavefront_switch(self, key: str):
+        """The Wavefront switch clicked: switch to that one, after a confirmation (Oriole closes the one running, then
+        starts it), and only while Wavefront is free; clicked back while the last one is still closing: cancelled."""
+        d = self.driver
+        if d.switching is not None and d.switching.old.KEY == key:
+            if d.cancel_switch():
+                self._use(d.wf)
+            else:
+                self.log(f"too late to cancel: {d.switching.old.NAME} is closed, {d.wf.NAME} starts", "warn")
             return
-        if self.driver.busy or self.driver.script_running:
-            self.log("not now: Wavefront is running Oriole's last script", "warn")
-            self.wavefront_actions[self.wf.KEY].setChecked(True)
+        if d.busy or d.script_running:
+            self.log(f"not now: {self._busy_reason()}", "warn")
+            return
+        new, old = self.wavefronts[key], self.wf
+        if not new.supported:
+            text, button = f"Oriole drives {new.NAME} instead of {old.NAME} (started by hand).", f"Use {new.NAME}"
+        elif old.running() is not None:
+            text = (f"Oriole closes {old.NAME} (the patterns it holds are lost; if it asks to confirm its exit, Oriole "
+                    f"answers yes), waits for it to quit, then starts {new.NAME}. It takes a little while, and nothing "
+                    f"can be sent to Wavefront meanwhile.")
+            button = f"Close {old.NAME}, start {new.NAME}"
+        else:
+            text, button = f"{old.NAME} is not running: Oriole starts {new.NAME}.", f"Start {new.NAME}"
+        if self._choose(f"Switch to {new.NAME}", text, {"switch": button}) is None:
+            self.log(f"still {old.NAME}")
             return
         self.config.wavefront = key
         self.save_config()
-        self.wf = self._new_wavefront(key)
-        self.driver.use(self.wf)
+        d.switch(new)
+        self._use(new)
+
+    def _other_running_at_start(self, other: wavefront.Wavefront):
+        """Oriole opens on the last Wavefront used, and another one runs: use that one, or close it and start the
+        last one; Cancel: neither (said in red)."""
+        choices = {"use": f"Use {other.NAME}"} if other.READY else {}
+        choices["switch"] = f"Close {other.NAME}, start {self.wf.NAME}"
+        choice = self._choose("Another Wavefront is running",
+                              f"{other.NAME} is running, and Oriole was last used with {self.wf.NAME}. Only one "
+                              f"Wavefront at a time drives the SLM.", choices)
+        if choice == "use":
+            self.config.wavefront = other.KEY
+            self.save_config()
+            self.driver.adopt(other)
+            self._use(other)
+        elif choice == "switch":
+            self.driver.switch(self.wf, old=other)
+
+    def _use(self, wf: wavefront.Wavefront):
+        """The window shows the Wavefront driven now: the switch, its folder, its help."""
+        self.wf = wf
+        self.wf_switch.set_current(wf.KEY)
         self._show_wavefront_folder()
         self._watch_folders()
         self.refresh_masks()
-        self.log(f"{self.wf.NAME} chosen")
-        if self.wf.supported and not self.wf_timer.isActive():
+        self.wavefront_changed()
+        if wf.supported and not self.wf_timer.isActive():
             self.wf_timer.start()
-        self.driver.recheck()
+
+    def _busy_reason(self) -> str:
+        d = self.driver
+        if d.switching is not None:
+            return f"switching to {d.wf.NAME}"
+        if d.calibrating is not None:
+            return "calibrating (■ STOP CALIBRATION stops it)"
+        if d.busy:
+            return "Wavefront is computing masks"
+        return "Wavefront is running Oriole's last script"
 
     def _build_visual(self) -> QtWidgets.QVBoxLayout:
         col = QtWidgets.QVBoxLayout()
@@ -195,6 +230,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.view.vb.clicked.connect(self._on_click)
         self.view.vb.dragged.connect(self._on_drag)
         self.view.mouseMoved.connect(self._on_mouse)
+        self.view.slmClicked.connect(self._hide_slm_ring)
         self.view.show_placeholder()
         col.addWidget(self.view, stretch=1)
         self.lbl_mouse = QtWidgets.QLabel(" ")
@@ -207,6 +243,12 @@ class MainWindow(QtWidgets.QMainWindow):
         col.addWidget(title_label("HOLO · SLM", HOLO_COLOUR))
         setup = QtWidgets.QGroupBox("Settings")
         box = QtWidgets.QVBoxLayout(setup)
+        self.wf_switch = Switch({key: wf.NAME for key, wf in self.wavefronts.items()}, self.wf.KEY, HOLO_COLOUR,
+                                {key: "not ready yet" for key, wf in self.wavefronts.items() if not wf.READY})
+        self.wf_switch.setToolTip("the Wavefront Oriole drives over TCP: switching closes the one running, then starts "
+                                  "the other (asks first)")
+        self.wf_switch.chosen.connect(self._on_wavefront_switch)
+        box.addWidget(self.wf_switch)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Wavefront folder"))
         row.addStretch(1)
@@ -267,6 +309,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.holo_box = CalibrationBox(self.config.holo)
         self.holo_box.changed.connect(self._on_calibration)
         col.addWidget(self.holo_box)
+        self.btn_calibrate = button("Calibrate with the camera", self.calibrate)
+        col.addWidget(self.btn_calibrate)
         manual = QtWidgets.QGroupBox("Manual")
         grid = QtWidgets.QGridLayout(manual)
         grid.addWidget(QtWidgets.QLabel("mask"), 0, 0)
@@ -325,7 +369,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """The folder of this experiment, asked by the first Generate of a session or by … (the dialog opens on the
         experiment drive): its Phasemasks folder, made if needed, holds this session's masks."""
         if self.driver.busy:
-            self.log("not now: Wavefront is computing masks", "warn")
+            self.log(f"not now: {self._busy_reason()}", "warn")
             return
         start = str(self.mask_dir.parent) if self.mask_dir else self.config.experiment_drive
         chosen = QtWidgets.QFileDialog.getExistingDirectory(
@@ -419,13 +463,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config.last_dir = str(Path(path).parent)
         self.set_image(image, path)
 
-    def set_image(self, image: np.ndarray, source: str = "", announce: bool = True):
-        """Show a camera image (a file, or from Micro-Manager). ``announce``: log it and check its size (live frames
-        do so only when their size changes)."""
+    def set_image(self, image: np.ndarray, source: str = "", announce: bool = True, look: camera.Look | None = None):
+        """Show a camera image (a file, or from Micro-Manager, shown as its window shows it: ``look``). ``announce``:
+        log it and check its size (live frames do so only when their size changes)."""
         image = np.asarray(image, dtype=np.float32)
         resized = self.image is None or image.shape != self.image.shape
         self.image, self.image_source = image, source
-        self.view.set_image(image, fit=resized)
+        self.view.set_image(image, fit=resized, look=look)
         if resized:
             self.redraw_field()
         if not (announce or resized):
@@ -464,12 +508,22 @@ class MainWindow(QtWidgets.QMainWindow):
             self.frames_wanted = True
         self.feed.set_live(on)
         self.log("Micro-Manager live: on" if on else "Micro-Manager live: off")
+        if not on:                                      # Live off, Snap, Update, Reset, the camera lost
+            self.driver.stop_calibration("Live switched off")
 
-    def _on_frame(self, image, kind: str):
+    def _on_frame(self, image, kind: str, exposed_after: float = 0.0):
         if not self.frames_wanted:                      # still on its way when Reset was pressed
             return
         source = {"snap": "Micro-Manager snap", "shown": "Micro-Manager's image"}.get(kind, "Micro-Manager live")
-        self.set_image(image, source, announce=source != self.image_source or kind != "live")
+        self.set_image(image, source, announce=source != self.image_source or kind != "live", look=self.mm_look)
+        if kind == "live":
+            self.driver.frame(image, exposed_after)     # counted by a calibration running
+
+    def _on_look(self, look: camera.Look):
+        """Micro-Manager's window shows its images otherwise (contrast, gamma): its image here too."""
+        self.mm_look = look
+        if self.image is not None and self.image_source.startswith("Micro-Manager"):
+            self.view.set_image(self.image, fit=False, look=look)
 
     def _on_camera_ended(self, message: str, level: str):
         self.log(message, level)
@@ -499,6 +553,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self._edit_spots([p for i, p in enumerate(self.spots) if i != k])
         elif not right and 0 <= x < w and 0 <= y < h:
             self._edit_spots(self.spots + [(x, y)])
+
+    def _hide_slm_ring(self):
+        """A left click inside the SLM ring hides it, here only (the SLM keeps its mask): the next click there adds a
+        spot."""
+        if self.slm_spot is None:
+            return
+        self.slm_spot = None
+        self.redraw_spots()
+        self.log("SLM ring hidden: the SLM still holds its mask")
 
     def _spot_at(self, x: float, y: float) -> int | None:
         """Index of the spot under (x, y), if any."""
@@ -644,7 +707,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_wavefront.setStyleSheet(f"color: {TONES[tone]}; font-weight: bold;")
         stopped = self.driver.folder is None
         self.btn_wavefront.setText("Start" if stopped else "Check")
-        self.btn_wavefront.setEnabled(self.wf.supported and not (self.driver.started and stopped))
+        self.btn_wavefront.setEnabled(self.wf.supported and self.driver.switching is None
+                                      and not (self.driver.started and stopped))
         self.btn_wavefront.setToolTip(f"start {self.wf.NAME} from the Wavefront folder" if stopped
                                       else f"ping {self.wf.NAME}: does it run Oriole's scripts? (if not, its "
                                            f"{self.wf.SERVER} ticked again)")
@@ -676,6 +740,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ holo: folders
     def sweep_mask_folder(self):
+        if self.driver.switching is not None or self.driver.calibrating is not None:
+            self.log(f"not now: {self._busy_reason()}", "warn")
+            return
         if self.driver.busy:
             self.log("not now: Wavefront is saving masks in that folder", "warn")
             return
@@ -731,11 +798,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_generate()
 
     def _show_generate(self):
-        """Load, and the Generate button: STOP while generating, locked while cleaning up after an abort (the seconds
-        counted down) or storing the masks, yellow while Wavefront's or the session's phase mask folder holds masks."""
+        """Load, Calibrate (its STOP while it runs), and the Generate button: STOP while generating, locked while
+        cleaning up after an abort (the seconds counted down), storing the masks or calibrating, yellow while
+        Wavefront's or the session's phase mask folder holds masks."""
         d = self.driver
+        calibrating = d.calibrating is not None
         self.btn_load_mask.setEnabled(self.combo_mask.count() > 0 and not d.busy)
-        self.btn_generate.setEnabled(d.cleanup is None and d.storing is None)
+        self.btn_generate.setEnabled(d.cleanup is None and d.storing is None and d.switching is None
+                                     and not calibrating)
+        self.btn_calibrate.setEnabled(calibrating or not d.busy)
+        if calibrating:
+            text, style, tip = "■ STOP CALIBRATION", STOP_STYLE, "stop the calibration: the holo calibration unchanged"
+        else:
+            text, style, tip = "Calibrate with the camera", "", (
+                f"Show the spots one at a time on the SLM (computed, nothing saved), find each on Micro-Manager's live "
+                f"and type in the holo calibration closest to them all: {autocal.MIN_SPOTS} spots at least, spread "
+                f"over the SLM field (its corners and centre). The shutter is opened and Live switched on meanwhile.")
+        self.btn_calibrate.setText(text)
+        if self.btn_calibrate.styleSheet() != style:
+            self.btn_calibrate.setStyleSheet(style)
+        self.btn_calibrate.setToolTip(tip)
         if d.cleanup is not None:
             left = d.cleanup_left()
             state = (f"CLEANING UP IN {math.ceil(left)} s" if left > 0 else "CLEANING UP…", STOP_STYLE,
@@ -761,6 +843,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def generate(self):
         """The checks and questions before a generation (Wavefront, the folders, the field), then the driver's."""
         d = self.driver
+        if d.switching is not None or d.calibrating is not None:
+            self.log(f"not now: {self._busy_reason()}", "warn")
+            return
         if d.busy:
             self.log("Wavefront is still computing the previous masks", "warn")
             return
@@ -770,7 +855,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.choose_mask_folder()
             if self.mask_dir is None:
                 return
-        out_dir, mask_dir = self.wf.output_dir, self.mask_dir
+        out_dir, mask_dir = self.wf.session_output(self.mask_dir), self.mask_dir
         if not out_dir.is_dir():
             self.log(f"Wavefront's phase mask folder not found: {out_dir}", "error")
             return
@@ -793,8 +878,9 @@ class MainWindow(QtWidgets.QMainWindow):
         """Wavefront's phase mask folder and the session's must hold no mask: a warning says what is left and sweeps
         it if you say so."""
         left = []
-        for what, folder in (("Wavefront's phase mask folder", out_dir), ("phase mask folder of this session",
-                                                                         mask_dir)):
+        folders = {mask_dir: "phase mask folder of this session"}       # Wavefront's own first, when it has one
+        folders = {out_dir: "Wavefront's phase mask folder", **folders} if out_dir != mask_dir else folders
+        for folder, what in folders.items():
             found = holo.oriole_files(folder)
             if found:
                 left.append(f"{what}: {plural(len(found), 'file')} "
@@ -807,7 +893,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         "\n\nSweep them and generate?", {"sweep": "Sweep and generate"}) is None:
             self.log("not generating: the phase mask folders must be empty", "warn")
             return False
-        done = holo.sweep_logged(self.log, out_dir, mask_dir)
+        done = holo.sweep_logged(self.log, *folders)
         if done is None:
             return False
         if done.left:                                   # in use, or written again at once: Wavefront still busy
@@ -851,13 +937,71 @@ class MainWindow(QtWidgets.QMainWindow):
             return None
         return ["in"] * len(self.spots)
 
+    # ------------------------------------------------------------------ holo: calibration with the camera
+    def calibrate(self):
+        """Calibrate, or STOP it: the spots in the SLM field shown one at a time on the SLM (computed, nothing saved),
+        each found on Micro-Manager's live, the holo calibration closest to them all typed in (driver.calibrate,
+        autocal, calibrated); the shutter opened and Live switched on meanwhile, both put back after."""
+        d = self.driver
+        if d.calibrating is not None:
+            d.stop_calibration("STOP pressed")
+            return
+        if d.busy:
+            self.log(f"not now: {self._busy_reason()}", "warn")
+            return
+        if not self._have_spots():
+            return
+        cal, diameter = self.config.holo, self.spin_diam.value()
+        spots_um = cal.to_um(self.spots, self.image.shape)
+        inside = [k for k, (x, y) in enumerate(spots_um) if holo.field_fit(x, y, diameter) == "in"]
+        if len(inside) < len(self.spots):
+            out = [f"spot {k + 1}" for k in range(len(self.spots)) if k not in inside]
+            self.log(f"left out of the calibration, (partly) outside the SLM field: {', '.join(out)}", "warn")
+        problem = autocal.geometry_problem(spots_um[inside])
+        if problem:
+            self.log(f"not calibrating: {problem}", "warn")
+            return
+        if not d.calibrate([self.spots[k] for k in inside], spots_um[inside], diameter, cal, [k + 1 for k in inside]):
+            return
+        self.calibration_put_back = (not self.shutter.is_open, not self.btn_live.isChecked())
+        if not self.shutter.is_open:
+            self.open_shutter()
+            if not self.shutter.is_open:
+                d.stop_calibration("the shutter did not open")
+                return
+        if not self.btn_live.isChecked():
+            self.btn_live.setChecked(True)
+
+    def calibrated(self, result: autocal.Result | None):
+        """A calibration ended (the driver's View): the shutter and Live put back as they were; what it found typed in
+        the holo Calibration box, at once when it is close to every spot (autocal.Result.ask), else if you say so."""
+        close, live_off = self.calibration_put_back
+        self.calibration_put_back = (False, False)
+        if live_off and self.btn_live.isChecked():
+            self.btn_live.setChecked(False)
+        if close and self.shutter.is_open:
+            self.close_shutter()
+        if result is None:
+            return
+        was = self.config.holo
+        why = result.ask()
+        if why is not None and self._choose(
+                "Calibration found, not for every spot",
+                f"{why[0].upper()}{why[1:]}.\n\nFound: {autocal.describe(result.cal)}\nNow: {autocal.describe(was)}",
+                {"apply": "Apply it anyway", "keep": "Keep the old one"}) != "apply":
+            self.log(f"holo calibration kept as it was ({why})", "warn")
+            return
+        self.holo_box.set_calibration(result.cal)
+        self.log(f"holo calibration set: {autocal.describe(result.cal)} (was {autocal.describe(was)}); the masks made "
+                 f"before put their spots where the old one said: generate them again")
+
     # ------------------------------------------------------------------ holo: manual
     def load_selected_mask(self):
         if self.mask_dir is None or not self.combo_mask.currentText():
             self.log(f"no {holo.PREFIX}<n> mask in the phase mask folder of this session", "warn")
             return
         if self.driver.busy:
-            self.log("not now: Wavefront is computing masks", "warn")
+            self.log(f"not now: {self._busy_reason()}", "warn")
             return
         n = int(self.combo_mask.currentText())
         name = holo.mask_name(n)
@@ -931,8 +1075,9 @@ class MainWindow(QtWidgets.QMainWindow):
         setattr(self.config, self.wf.ROOT_KEY, root)
         self.save_config()
         self.wf.root = Path(root)
-        if not self.wf.output_dir.is_dir():
-            self.log(f"folder not found: {self.wf.output_dir}", "warn")
+        folder = self.wf.output_dir or self.wf.root
+        if not folder.is_dir():
+            self.log(f"folder not found: {folder}", "warn")
         self._watch_folders()
         self.refresh_masks()
         self.driver.recheck()                           # its folders checked again

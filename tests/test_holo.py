@@ -18,17 +18,31 @@ DATA = Path(__file__).resolve().parent / "data"
 
 
 def test_drawn_spot(tmp_path):
-    # Wavefront's own drawing of DHgui's drawSpot(-115.9495,74.619,10) (Pattern9, 2026 10 22): 1.8 µm off
+    # Wavefront's own drawing of DHgui's drawSpot(-115.9495,74.619,10) (Pattern9, 2026 10 22): 0.6 µm off
     shutil.copy(DATA / "Pattern9_000.rawSrc.png", tmp_path)
-    drawn = drawn_spot(tmp_path, "Pattern9", 10)
-    assert drawn == pytest.approx((-114.40, 73.68), abs=0.01)
-    assert not off_spot(drawn, -115.9495, 74.619, 10) and not off_spot(drawn, -110.0, 74.619, 10)  # 4.4 µm off
+    drawn = drawn_spot(tmp_path, "Pattern9")
+    assert drawn == pytest.approx((-115.42, 74.34), abs=0.01)
+    assert not off_spot(drawn, -115.9495, 74.619, 10) and not off_spot(drawn, -111.0, 74.619, 10)  # 4.4 µm off
     assert off_spot(drawn, -72.4, 28.4, 10)                                                     # Pattern8's spot
-    assert not off_spot(drawn, -114.4, 76.0, 2) and off_spot(drawn, -114.4, 77.0, 2)          # 3 µm at least
+    assert not off_spot(drawn, -115.4, 77.0, 2) and off_spot(drawn, -115.4, 77.5, 2)          # 3 µm at least
     imageio.imwrite(tmp_path / "Pattern1_000.rawSrc.png", np.zeros((576, 576), np.uint8))
-    nothing = drawn_spot(tmp_path, "Pattern1", 10)
+    nothing = drawn_spot(tmp_path, "Pattern1")
     assert np.isnan(nothing).all() and off_spot(nothing, 0, 0, 10)                              # nothing drawn
-    assert drawn_spot(tmp_path, "Pattern2", 10) is None                                         # nothing to check
+    assert drawn_spot(tmp_path, "Pattern2") is None                                             # nothing to check
+
+
+@pytest.mark.parametrize("d", [2, 3, 5, 7])
+def test_drawn_spot_small(tmp_path, d):
+    # a spot a few pixels across, drawn as Wavefront does (the pixels whose centre is within its radius), wherever
+    # it falls in a pixel: found where it is (its area once put a 5 µm spot at (-95.9, 84.1) 7 µm off)
+    um_px = 375.6 / 576
+    yy, xx = np.mgrid[0:576, 0:576] + 0.5
+    for dx in np.linspace(0, 1, 5):
+        for dy in np.linspace(0, 1, 5):
+            x, y = -95.9 + dx * um_px, 84.1 + dy * um_px
+            disc = np.hypot(xx - 288 - x / um_px, yy - 288 + y / um_px) <= d / um_px / 2
+            imageio.imwrite(tmp_path / "Pattern1_000.rawSrc.png", (disc * 255).astype(np.uint8))
+            assert np.hypot(*np.subtract(drawn_spot(tmp_path, "Pattern1"), (x, y))) < 0.5
 
 
 def test_sweep_guards(tmp_path, monkeypatch):

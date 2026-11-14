@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 EPI_SIZE = (672, 512)       # width, height of the epi camera images (binned 2x2) both calibrations are made for
+DECIMALS = {"x_um": 2, "y_um": 2, "rot_deg": 2, "stretch_x": 4, "stretch_y": 4}    # as typed in the window
 
 
 @dataclass
@@ -42,6 +43,10 @@ class Calibration:
     def px_um(self) -> float:
         """Mean µm per camera pixel (to draw spot sizes on the image)."""
         return (abs(self.stretch_x) + abs(self.stretch_y)) / 2
+
+    def rounded(self) -> "Calibration":
+        """As the window's boxes hold it (DECIMALS)."""
+        return Calibration(**{k: round(float(v), DECIMALS[k]) for k, v in asdict(self).items()})
 
     def to_dict(self) -> dict:
         return asdict(self)

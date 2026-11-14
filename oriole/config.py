@@ -23,7 +23,7 @@ class Config:
     last_dir: str = ""             # last directory used in file dialogs
     linked_bin: str = ""           # last bin the spot bin was merged into
     wfd_root: str = r"E:\wfdIV_20261022"    # Wavefront IV install: wfdIV.exe and GeneratedPhasemasks\
-    wfd5_root: str = ""            # Wavefront V install (not ready yet)
+    wfd5_root: str = r"E:\WavefrontV\wfdV-260323-b407e2c"   # Wavefront V install: wfdV.exe
     start_wavefront: bool = True   # Oriole starts Wavefront when it is not running
     wavefront: str = "IV"          # the Wavefront Oriole drives over TCP: "IV" or "V" (wavefront.VERSIONS)
     experiment_drive: str = "D:\\"  # where the dialog choosing the session's phase mask folder opens

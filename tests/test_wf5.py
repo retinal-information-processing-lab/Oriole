@@ -68,7 +68,8 @@ def test_not_ready_yet(tmp_path):
     assert not wf.READY and wf.ROOT_KEY == "wfd5_root"
     with pytest.raises(NotImplementedError, match="Wavefront V: how a script answers is not known yet"):
         wf.link.send("x")
-    for call in (wf.running, wf.start, lambda: wf.load_script("x.png"), lambda: wf.tick(tmp_path)):
+    assert wf.running() is None                      # its process not known yet: never seen running
+    for call in (wf.start, lambda: wf.load_script("x.png"), lambda: wf.tick(tmp_path)):
         with pytest.raises(NotImplementedError, match="Wavefront V: .* not known yet"):
             call()
-    assert "blobEditorSrv.drawSpot(1.0000,2.0000,0,10.0000)" in wf.mask_script("Pattern1", 1, 2, 10)   # a draft
+    assert "blobEditorSrv.drawSpot(1.0000,2.0000,0,10.0000)" in wf.mask_script("Pattern1", 1, 2, 10, tmp_path)

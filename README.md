@@ -13,8 +13,24 @@ Formerly named **Aule**: the settings in `~/.aule/config.json` are picked up on 
 This branch is checked out in `E:\Oriole-tcp` (a git worktree) and started from the **Oriole TCP**
 desktop shortcut. The usual **Oriole** shortcut keeps running branch `oriole` from `E:\Oriole`.
 Both share `~/.oriole/config.json` (each ignores the other's extra keys). What differs so far:
-* **Window title and menu:** the title says *Oriole TCP*. A **Wavefront** menu chooses the
-  Wavefront Oriole drives over TCP: IV, or V (not ready yet).
+* **Window title:** the title says *Oriole TCP*.
+* **The switch Wavefront IV | Wavefront V** (top of the holo *Settings*) chooses the Wavefront
+  Oriole drives over TCP. They share the SLM, so only one runs at a time, and switching is not
+  done lightly:
+  * refused while Wavefront is busy (a generation, its cleanup, a script not answered yet);
+  * a confirmation first: Oriole closes the one running (the patterns it holds are lost), then
+    starts the other;
+  * Oriole closes it as its close box does, and answers *yes* when it asks to confirm its exit
+    (Wavefront IV: *wfdIVCore*); a key sent to that dialog first, then typed in it if it ignores
+    it. Still running after 15 s: the log says to close it by hand, and Oriole keeps waiting;
+  * once it has quit, 2 s later, the other one is started; the switch ends once its window is
+    open, and it is pinged as usual. Nothing can be generated or loaded meanwhile;
+  * clicked back while the first one is still closing: the switch is cancelled (answer *No* in its
+    exit dialog if it shows).
+  * The choice is kept in the config: **Oriole opens the last Wavefront used** (and starts it with
+    *start Wavefront with Oriole*). If the other one runs then, Oriole asks: use that one, or close
+    it and start the last one.
+  * Another version found running at any time is said in red, and Generate and Load are refused.
 * **Wavefront versions, side by side:** each version is a package of `oriole/wavefront/` (`wf4`
   for IV, `wf5` for V) implementing the same interface (`wavefront/base.py`: its program, its TCP
   link, its scripts, its words in the log). What every version's link shares (one kept connection,
@@ -119,6 +135,7 @@ the default settings (the file is kept as `config.json.bad`).
  Calibration            right click on a spot: remove it      Calibration
   X  Y  rotation        (spots are numbered 1..N)              X  Y  rotation
   stretch X / Y                                                stretch X / Y
+                                                              Calibrate with the camera
                                                               Manual
                                                                mask [n] Load   shutter Open / Close
  EXTRACT BIN                                                  GENERATE PHASE MASKS
@@ -129,7 +146,8 @@ the default settings (the file is kept as `config.json.bad`).
 Every value typed in the window is saved at once in `~/.oriole/config.json`. Until an image is
 loaded the middle shows a camera framing target of the expected size (672 × 512).
 
-**Calibration** (typed by hand, one per side, kept in `~/.oriole/config.json`). A camera pixel
+**Calibration** (typed by hand, one per side, kept in `~/.oriole/config.json`; the holo one can
+also be found with the camera: *Calibrate with the camera*, below). A camera pixel
 `p` of an image of W × H pixels goes to
 
     µm = R(-rotation) · diag(stretch X, stretch Y) · (p + 0.5 - (W/2, H/2)) + (X, Y)
@@ -163,6 +181,12 @@ Oriole left the Hamamatsu sending black frames until Micro-Manager was restarted
 * **Camera settings:** Oriole never changes them. It logs them (binning, exposure) when they
   change, in yellow when they differ from the epi settings (2×2, 1000 ms): set those in
   Micro-Manager.
+* **Contrast:** images from Micro-Manager are shown as its Snap/Live window shows them, read with
+  the camera settings (at each Snap / Update, as Live starts, then every 2 s): its autostretch
+  (black and white at the darkest and brightest pixels, but the % it leaves out at each end) or the
+  range set there by hand, then its gamma. An image loaded from a file goes from its darkest to its
+  brightest pixel. Only the display changes: the pixel values (16-bit, the rig's camera giving 12
+  bits, 0–4095) are used as they come.
 * **Micro-Manager not running, or its server off:** said in the log after half a second.
 * **Quitting:** Oriole always quits completely, even when Micro-Manager no longer answers.
 
@@ -195,7 +219,7 @@ ones Plerion counts).
   `<scriptEngine>` entries of `invoke.xml` in `wfdIV.cfg`): the scripts call `deleteProfile(id)`
   for every ID from 0 to 500 (about 0.35 s).
 * Each saved mask is compared with the spot Wavefront drew for it, `Pattern<n>_000.rawSrc.png`
-  (white disc on black, (0, 0) µm at the centre, y up, µm per pixel from the disc's area): a spot
+  (white disc on black, (0, 0) µm at the centre, y up, the image being Wavefront's field): a spot
   more than half a diameter (3 µm at least) from where it was asked aborts the generation;
   nothing drawn only gets a big red warning.
 * The scripts are sent over TCP one at a time, and each mask is checked: its png must be written,
@@ -252,9 +276,9 @@ again). A core that is
 empty or missing (licence), a missing `GeneratedPhasemasks` folder, or a Wavefront that does not
 start within 20 s, is said in the log, with the other installs
 next to it. A Wavefront started by hand that saves its masks elsewhere (`rootPath`, e.g. right
-after a reinstall) is said too: close it and press Start. Closing Wavefront asks to confirm:
-Oriole never closes it (it keeps running when Oriole closes). Generate and Load say at once when
-Wavefront is not running.
+after a reinstall) is said too: close it and press Start. Oriole closes Wavefront only when you
+switch to the other one (above): it keeps running when Oriole closes. Generate and Load say at once
+when Wavefront is not running.
 
 **Wavefront's field on the image**, through the holo calibration, as Wavefront draws it (measured
 on its display, in µm around its (0, 0)): its square (the 576 px canvas, ±187.8 µm) as a red
@@ -272,17 +296,47 @@ in `oriole/holo.py` (`FIELD_HALF_UM`, `EFFICIENCY_RADII_UM`, `CROSS_HALF_UM`).
 onto the SLM, over TCP: loaded once Wavefront answered (no answer within 5 s, an error, or not
 reachable: not loaded, said in red). Its spot
 gets a purple *SLM* ring on the image, where it was clicked (read from `Pattern_spots.json`; a
-mask with no record there, or made again since, e.g. by DHgui, is loaded without a ring). *Open* /
-*Close* drive the shutter (NI-DAQ output from the holo *Settings*, `Dev1/ao0` by default;
-10 V = open, as Plerion). Oriole only holds that output while the shutter is open and closes it
-on exit: close it before starting a Plerion protocol.
+mask with no record there, or made again since, e.g. by DHgui, is loaded without a ring). A left
+click inside the ring hides it, in the window only (the SLM keeps its mask); the next click there
+adds a spot. *Open* / *Close* drive the shutter (NI-DAQ output from the holo *Settings*, `Dev1/ao0`
+by default; 10 V = open, as Plerion). Oriole only holds that output while the shutter is open and
+closes it on exit: close it before starting a Plerion protocol.
+
+**Calibrate with the camera** (under the holo calibration) finds the holo calibration from the
+spots themselves, as was done by hand on 2026-10-27 (3.6 → 0.7 µm rms):
+* **Spots:** click 5 or more, spread over the SLM field (its corners and centre). A spot (partly)
+  outside the field is left out; too few, or bunched up or in a line (less than 30 µm across their
+  narrowest direction), and nothing starts.
+* **Nothing saved:** Wavefront computes each spot onto the SLM in turn (the mask script stopped at
+  `proceedPhp()`: no name, no save), one script at a time as always. No mask file, no folder; the
+  last spot stays on the SLM, as after a Generate.
+* **Shutter and Live:** opened and switched on if they are not, put back as they were at the end.
+* **Frames:** 3 per spot, all exposed after the spot was on the SLM: 1 s after Wavefront answered,
+  each live frame being dated by `camera.Feed` (a frame new at a read was not there at the read
+  before, so it was exposed after that one began, minus an exposure and 0.1 s). The first new frame
+  after a Load can still hold the last spot; these never count, and a slow camera only makes it
+  wait longer. The exposure is read again every 2 s during Live. No frame for 15 s, frames not
+  672 × 512, or a script not answered: stopped, said in red.
+* **A spot's place:** the centre of the circle of its diameter collecting the most light (holo
+  spots are speckled), to 1/8 px, within 40 µm of where it was clicked, after taking away the
+  per-pixel median of all the spots' frames (zero order, hot pixels, camera bands). Seen on 2 of
+  its 3 frames at least, its place is their mean.
+* **The fit:** X, Y, rotation and stretches closest to all the spots seen (least squares, µm).
+  Typed in at once (and saved) when 5 spots or more were seen and each is within 2 µm of it;
+  otherwise a dialog asks (*Apply it anyway* / *Keep the old one*). The log gives each spot, how
+  far off it was and is, and says when a general affine (a shear) would do clearly better. The
+  masks made before put their spots where the old calibration said: generate them again.
+* **■ STOP CALIBRATION**, switching Live off, Snap, Update or Reset stop it, nothing changed.
 
 ## Layout
 
 ```
 oriole/
   calibration.py  the 5-number manual calibration, the expected epi image size
-  camera.py       Snap / Live from the running Micro-Manager (pycro-manager server, pyjavaz)
+  autocal.py      the holo calibration with the camera: a spot's place on a frame (the circle
+                  collecting the most light), the 5 numbers closest to all the spots, the result
+  camera.py       Snap / Live from the running Micro-Manager (pycro-manager server, pyjavaz),
+                  each live frame dated (exposed after)
   wavefront/      the Wavefront programs Oriole drives over TCP, one package per version
     __init__.py     the versions (VERSIONS: the Wavefront menu), the one chosen in the config
     base.py         what Oriole needs from any version (the interface)
@@ -290,10 +344,12 @@ oriole/
     winproc.py      processes and windows of this PC (Windows), starting a program
     qtini.py        QSettings ini files (a key read, keys set, every other line kept)
     wf4/            Wavefront IV: program (install, wfdIV.ini, script folder), link (blueBoxServer,
-                    QDataStream, ORIOLE DONE / ERROR), scripts (mask, Load, Tcp server tick), help
+                    QDataStream, ORIOLE DONE / ERROR), scripts (mask, spot not saved, Load, Tcp
+                    server tick), help
     wf5/            Wavefront V, not ready yet: link (tcpPort.txt, magic + CRC-16), what is left to do
   driver.py       the holo state machine, without Qt: Wavefront watched, its scripts one at a time,
-                  ping / tick, generation (checks, retries, abort, cleanup, masks stored), Load
+                  ping / tick, generation (checks, retries, abort, cleanup, masks stored), Load,
+                  calibration (spots shown one by one, frames counted)
   holo.py         Wavefront's field, mask files and checks, folder sweeps, masks stored, spot record
   visual.py       spots -> DMD discs, spot bin + json, merge into a linked bin
   shutter.py      NI-DAQ analog-output shutter

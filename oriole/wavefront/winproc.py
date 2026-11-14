@@ -63,10 +63,10 @@ def _process_folder(k32, pid: int) -> Path | None:
         k32.CloseHandle(handle)
 
 
-def window_open(pid: int, title: str) -> bool:
-    """The process ``pid`` shows a window whose title starts with ``title``."""
+def _windows(pid: int) -> list[tuple[int, str]]:
+    """The visible windows of the process ``pid``: (handle, title)."""
     if not SUPPORTED:
-        return False
+        return []
     import ctypes
     from ctypes import wintypes as wt
     user32 = ctypes.WinDLL("user32")
@@ -79,13 +79,67 @@ def window_open(pid: int, title: str) -> bool:
         if owner.value == pid and user32.IsWindowVisible(hwnd):
             text = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, text, 256)
-            if text.value.startswith(title):
-                found.append(hwnd)
-                return False
+            found.append((hwnd, text.value))
         return True
 
     user32.EnumWindows(visit, 0)
-    return bool(found)
+    return found
+
+
+def _user32():
+    """user32, with the signatures used here (64-bit window handles and message parameters)."""
+    import ctypes
+    from ctypes import wintypes as wt
+    user32 = ctypes.WinDLL("user32")
+    user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.GetForegroundWindow.restype = wt.HWND
+    return user32
+
+
+def _window(pid: int, title: str) -> int | None:
+    return next((hwnd for hwnd, text in _windows(pid) if text.startswith(title)), None)
+
+
+def window_titles(pid: int) -> list[str]:
+    """The titles of the visible windows of the process ``pid``."""
+    return [text for _, text in _windows(pid)]
+
+
+def window_open(pid: int, title: str) -> bool:
+    """The process ``pid`` shows a window whose title starts with ``title``."""
+    return _window(pid, title) is not None
+
+
+def close_window(pid: int, title: str) -> bool:
+    """Ask that window of ``pid`` to close, as its close box does (WM_CLOSE): False when it shows no such window."""
+    hwnd = _window(pid, title)
+    if hwnd is None:
+        return False
+    _user32().PostMessageW(hwnd, 0x0010, 0, 0)                          # WM_CLOSE
+    return True
+
+
+def confirm(pid: int, title: str, front: bool = False) -> bool:
+    """Press Enter in that window of ``pid`` (a dialog: its default button), sent to that window only; ``front``:
+    brought to the front and typed instead (for a program that ignores keys sent to it), never into another window.
+    False when it shows no such window, or it could not be brought to the front."""
+    hwnd = _window(pid, title)
+    if hwnd is None:
+        return False
+    user32 = _user32()
+    if not front:
+        for message in (0x0100, 0x0101):                                # WM_KEYDOWN, WM_KEYUP: VK_RETURN
+            user32.PostMessageW(hwnd, message, 0x0D, 0 if message == 0x0100 else 0xC0000001)
+        return True
+    user32.keybd_event(0x12, 0, 0, 0)                                   # Alt pressed: lets this process take the front
+    user32.keybd_event(0x12, 0, 2, 0)
+    user32.SetForegroundWindow(hwnd)
+    if user32.GetForegroundWindow() != hwnd:
+        return False
+    user32.keybd_event(0x0D, 0, 0, 0)
+    user32.keybd_event(0x0D, 0, 2, 0)
+    return True
 
 
 def launch(exe):

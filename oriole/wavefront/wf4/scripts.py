@@ -1,5 +1,5 @@
-"""The JavaScript Oriole has Wavefront IV run: one phase mask (DHgui GeneratePhaseMasks), a Load (Plerion's), the
-tick of its Tcp server. Its script commands are the <scriptEngine> entries of invoke.xml in wfdIV.cfg.
+"""The JavaScript Oriole has Wavefront IV run: one phase mask (DHgui GeneratePhaseMasks), a spot shown without saving
+it (the calibration), a Load (Plerion's), the tick of its Tcp server. Its script commands are the <scriptEngine> entries of invoke.xml in wfdIV.cfg.
 
 Wavefront's pattern (profile) list, as tried on the rig: a computed or loaded pattern takes the lowest free ID (the
 number shown in the list); saveProfile(0) saves it only when that is 0, and deleteProfile(n) deletes the pattern of ID
@@ -25,6 +25,15 @@ def mask_script(profile: str, x_um: float, y_um: float, diameter_um: float) -> s
              "var date = new Date();", "var curDate = null;",      # DHgui waits 1 s before saving
              "do { curDate = new Date(); }", "while(curDate-date < 1000);",
              "saveProfile(0);", "deleteProfile(0);"]
+    return "\n".join(lines) + "\n"
+
+
+def spot_script(x_um: float, y_um: float, diameter_um: float) -> str:
+    """Show one spot at full power on the SLM, nothing saved (the automatic calibration): the mask script up to its
+    computation, no name, no wait, no save. Its pattern stays in the list (ID 0, on the SLM) until the next script,
+    which empties the list first like every script here."""
+    lines = [EMPTY_LIST, "cleanAllBlob();", "selectTool(2);", "setIntensity(1);",
+             f"drawSpot({x_um:.4f},{y_um:.4f},{diameter_um:.4f});", "proceedPhp();"]
     return "\n".join(lines) + "\n"
 
 

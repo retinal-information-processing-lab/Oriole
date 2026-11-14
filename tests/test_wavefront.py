@@ -8,7 +8,7 @@ from oriole.config import Config
 from oriole.wavefront import WavefrontIV, WavefrontV, qtini, winproc
 from oriole.wavefront.wf4 import program
 from oriole.wavefront.wf4.program import install_problem, other_installs, prepare
-from oriole.wavefront.wf4.scripts import load_script, mask_script
+from oriole.wavefront.wf4.scripts import load_script, mask_script, spot_script
 
 DHGUI_SCRIPT = Path(__file__).resolve().parents[1] / "DHgui_20261022" / "scripts" / "test.js"
 # as Wavefront (Qt 4 QSettings) writes %APPDATA%\wfdIV\wfdIV.ini: CRLF, backslashes doubled
@@ -36,8 +36,8 @@ def test_versions():
     assert holo.SWEEPABLE == {"generatedphasemasks": ["wfdIV.exe"], "phasemasks": [None]}
     wf = WavefrontIV(r"E:\wfdIV_20261022")
     assert wf.output_dir == Path(r"E:\wfdIV_20261022\GeneratedPhasemasks") and wf.CAN_TICK
-    with pytest.raises(NotImplementedError, match="Wavefront V: its process not known yet"):
-        WavefrontV("").running()
+    with pytest.raises(NotImplementedError, match="Wavefront V: how to start it not known yet"):
+        WavefrontV("").start()
 
 
 def test_install_problems_and_other_installs(tmp_path):
@@ -121,10 +121,21 @@ def test_mask_script_has_dhgui_layout():
         'setProfileName("Pattern56");', "selectTool(2);", "setIntensity(1);", "drawSpot(-41.0276,76.1798,10.0000);",
         "proceedPhp();", "var date = new Date();", "var curDate = null;", "do { curDate = new Date(); }",
         "while(curDate-date < 1000);", "saveProfile(0);", "deleteProfile(0);"]
-    assert WavefrontIV("").mask_script("Pattern56", -41.0276, 76.1798, 10) == js
+    assert WavefrontIV("").mask_script("Pattern56", -41.0276, 76.1798, 10, Path("anywhere")) == js
     if DHGUI_SCRIPT.exists():           # MATLAB reference (2 spots at intensity 0.5): same structure
         ref = [l for l in DHGUI_SCRIPT.read_text().splitlines() if not l.startswith(("setIntensity", "drawSpot"))]
         assert ref == [l for l in js.splitlines()[1:] if not l.startswith(("setIntensity", "drawSpot"))]
+
+
+def test_spot_script_is_the_mask_script_up_to_its_computation():
+    js = spot_script(-41.0276, 76.1798, 10)
+    assert js.splitlines() == [
+        "for (var id = 0; id <= 500; id++) { deleteProfile(id); }", "cleanAllBlob();", "selectTool(2);",
+        "setIntensity(1);", "drawSpot(-41.0276,76.1798,10.0000);", "proceedPhp();"]
+    assert not any(word in js for word in ("setProfileName", "saveProfile", "curDate"))     # nothing saved, no wait
+    assert WavefrontIV("").spot_script(-41.0276, 76.1798, 10) == js
+    with pytest.raises(NotImplementedError, match="Wavefront V: its spot script not known yet"):
+        WavefrontV("").spot_script(0, 0, 10)
 
 
 def test_load_script_is_plerions_with_the_list_emptied():

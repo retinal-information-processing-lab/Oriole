@@ -208,12 +208,14 @@ def mask_saved(png, since: float) -> bool:
     return st.st_size > 0 and st.st_mtime >= since - 1
 
 
-def drawn_spot(output_dir, profile: str, diameter_um: float) -> tuple[float, float] | None:
+def drawn_spot(output_dir, profile: str) -> tuple[float, float] | None:
     """Centre (x, y) µm of what Wavefront drew for ``profile``; (nan, nan) when nothing is drawn, None when there
     is no ``rawSrc.png`` to check.
 
-    rawSrc.png is the drawn pattern, white on black, with (0, 0) µm at the image centre and y up; its µm per
-    pixel comes from the disc's own area, the diameter asked for being known.
+    rawSrc.png is the drawn pattern, white on black, with (0, 0) µm at the image centre and y up; the image is
+    Wavefront's field (FIELD_HALF_UM each side; a 10 µm disc is drawn 7.65-7.78 px in radius there). Not from the
+    disc's own area: a disc a few pixels across has up to 10 % more or fewer pixels than its π r², which put a
+    5 µm spot 128 µm from the centre 7 µm off.
     """
     try:
         img = load_gray(Path(output_dir) / f"{profile}{SRC_SUFFIX}")
@@ -223,8 +225,8 @@ def drawn_spot(output_dir, profile: str, diameter_um: float) -> tuple[float, flo
     if len(xs) == 0:
         return float("nan"), float("nan")
     h, w = img.shape
-    um_px = diameter_um / (2 * np.sqrt(len(xs) / np.pi))
-    return float((xs.mean() + 0.5 - w / 2) * um_px), float((h / 2 - ys.mean() - 0.5) * um_px)
+    return (float((xs.mean() + 0.5 - w / 2) * 2 * FIELD_HALF_UM / w),
+            float((h / 2 - ys.mean() - 0.5) * 2 * FIELD_HALF_UM / h))
 
 
 def off_spot(drawn, x_um: float, y_um: float, diameter_um: float) -> bool:
@@ -232,10 +234,11 @@ def off_spot(drawn, x_um: float, y_um: float, diameter_um: float) -> bool:
     return not np.hypot(drawn[0] - x_um, drawn[1] - y_um) <= max(3.0, diameter_um / 2)
 
 
-def write_spot_record(output_dir, spots_px, spots_um, diameter_um: float, cal: Calibration) -> Path:
-    """``Pattern_spots.json`` next to the masks: which spot each Pattern<n> mask is."""
+def write_spot_record(output_dir, spots_px, spots_um, diameter_um: float, cal: Calibration,
+                      extra: dict | None = None) -> Path:
+    """``Pattern_spots.json`` next to the masks: which spot each Pattern<n> mask is (``extra``: what made them)."""
     path = Path(output_dir) / RECORD_NAME
-    d = {"created": _dt.datetime.now().isoformat(timespec="seconds"), "diameter_um": diameter_um,
+    d = {"created": _dt.datetime.now().isoformat(timespec="seconds"), **(extra or {}), "diameter_um": diameter_um,
          "calibration": cal.to_dict(),
          "masks": [{"mask": mask_png(output_dir, mask_name(k + 1)).name, "x_px": float(p[0]),
                     "y_px": float(p[1]), "x_um": float(u[0]), "y_um": float(u[1])}

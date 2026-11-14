@@ -11,6 +11,12 @@ Qt (the window is a View).
   each mask checked against the spot Wavefront drew; once all are saved they are moved into the session's folder.
   After STOP or an abort nothing more is sent, and Wavefront's folder is swept once it is done (cleanup).
 * A Load: one mask onto the SLM, loaded once its script answered.
+* A calibration (autocal): each spot computed onto the SLM in turn, nothing saved, then autocal.FRAMES_PER_SPOT frames
+  of Micro-Manager's live exposed after it was there (frame); once all are taken, the calibration closest to them goes
+  to the window (calibrated).
+* A switch to another Wavefront (they share the SLM: one at a time): the one running closed (its exit confirmed), a
+  moment's wait, the other started; nothing else meanwhile. Another version found running is said, and Generate and
+  Load are refused.
 
 poll() reads the answers and moves things on; the window calls it every 100 ms while ``active``.
 """
@@ -25,8 +31,8 @@ from typing import Protocol
 
 import numpy as np
 
-from . import holo
-from .calibration import Calibration
+from . import autocal, holo
+from .calibration import EPI_SIZE, Calibration
 from .text import names, plural
 from .wavefront import LinkError, Wavefront
 
@@ -42,7 +48,11 @@ PING_WAIT_S = 2.0           # a ping not answered this long: Wavefront does not 
 PING_EVERY_S = 3.0          # ... pinged again this often until it does
 TICK_WAIT_S = 5.0           # the tick of its server not answered this long: not taken
 LOAD_WAIT_S = 5.0           # a Load not answered this long: not done
-START_TIMEOUT_S = 20.0      # Wavefront started by Oriole, its program still not running after this long
+SLM_SETTLE_S = 1.0          # calibration: a spot's frames count once exposed this long after its script answered
+FRAME_WAIT_S = 15.0         # ... no frame counted for this long: the calibration stops (Live, camera)
+SWITCH_SETTLE_S = 2.0       # a switch: the next Wavefront started this long after the last one quit (SLM released)
+CONFIRM_EVERY_S = 1.0       # ... the exit dialog of the one closing answered this often while it shows
+CONFIRM_FRONT_S = 4.0       # ... typed in it (brought to the front) once it ignored the keys sent this long
 
 
 class View(Protocol):
@@ -62,6 +72,9 @@ class View(Protocol):
     def poll_soon(self):
         """poll() wanted every 100 ms, while ``active``."""
 
+    def calibrated(self, result: autocal.Result | None):
+        """A calibration ended: what it found, or None (stopped, or nothing found: said)."""
+
 
 def same_folder(a, b) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
@@ -69,10 +82,11 @@ def same_folder(a, b) -> bool:
 
 @dataclass
 class Job:
-    """The script of a phase mask for Wavefront to compute and save: ``png`` its file, for spot ``spot``."""
+    """The script of a phase mask for Wavefront to compute and save: ``png`` its file, for spot ``spot``. Without a
+    file: the script preparing the generation (Wavefront.begin_script), its answer all that counts."""
     name: str                               # Pattern<n>
     js: str
-    png: Path
+    png: Path | None
     spot: int = 0
     attempt: int = 1                        # sends so far
     sid: int | None = None                  # the id of its last send (its answer)
@@ -89,21 +103,36 @@ class Generation:
     diameter: float
     cal: Calibration
     fits: list[str]                         # holo.field_fit of each spot
-    out_dir: Path                           # Wavefront's own folder, where it saves them
+    out_dir: Path                           # where Wavefront saves them (its own folder, or the session's)
     mask_dir: Path                          # the session's Phasemasks, where they are moved once all are saved
     jobs: list[Job] = field(default_factory=list)   # the masks not saved yet, the first one sent to Wavefront
 
 
 @dataclass
 class Waiting:
-    """A ping, a Load or the tick of Wavefront's server, not answered yet."""
-    kind: str                               # "ping", "load" or "tick"
+    """A ping, a Load, the tick of Wavefront's server or a calibration spot, not answered yet."""
+    kind: str                               # "ping", "load", "tick" or "spot"
     sid: int
     sent: float
     say: bool = False                       # ping: its answer logged
     name: str = ""                          # load: the mask
-    n: int = 0
+    n: int = 0                              # load: its number; spot: which one of the calibration
     folder: Path | None = None              # load: the mask's folder; tick: the install
+
+
+@dataclass
+class Calibrating:
+    """An automatic calibration: each spot computed onto the SLM in turn (nothing saved), then
+    autocal.FRAMES_PER_SPOT camera frames of it exposed after it was there (Driver.frame)."""
+    spots_px: list[tuple[float, float]]     # where they were clicked
+    spots_um: np.ndarray                    # where Wavefront is asked to put them: the clicks through ``cal``
+    diameter: float
+    cal: Calibration
+    numbers: list[int]                      # their numbers on the image
+    frames: list[list[np.ndarray]]          # each spot's frames so far
+    k: int = 0                              # the spot on the SLM, or being computed
+    ready_at: float | None = None           # time.time() its frames count from (exposed after it); None: computing
+    waited_from: float = 0.0                # a frame awaited since then (FRAME_WAIT_S)
 
 
 @dataclass
@@ -126,9 +155,23 @@ class Storing:
     until: float
 
 
+@dataclass
+class Switch:
+    """From the Wavefront ``old`` to the one now driven: ``old`` closed ("closing"), a moment's wait ("settling"), the
+    new one started ("starting"), done once its window is open."""
+    old: Wavefront
+    since: float
+    phase: str = "closing"
+    at: float = 0.0                         # when the phase began
+    dialog_since: float | None = None       # when its exit dialog was first answered
+    confirmed: float = 0.0                  # when it was last answered
+    told: bool = False                      # asked to close it by hand
+
+
 class Driver:
-    def __init__(self, wf: Wavefront, view: View):
+    def __init__(self, wf: Wavefront, view: View, others=()):
         self.wf = wf
+        self.others: list[Wavefront] = list(others)    # the other versions: one found running is said
         self.view = view
         self.log = view.log
         self._forget()
@@ -136,6 +179,8 @@ class Driver:
         self.generation: Generation | None = None   # the masks being generated
         self.cleanup: Cleanup | None = None         # after an abort
         self.storing: Storing | None = None         # a generation done, its masks moved into the session folder
+        self.switching: Switch | None = None        # a switch to another Wavefront
+        self.calibrating: Calibrating | None = None  # an automatic calibration
 
     def _forget(self):
         """Nothing known of a running Wavefront (Oriole opens, or another Wavefront is chosen)."""
@@ -149,10 +194,13 @@ class Driver:
         self.waiting: Waiting | None = None         # a ping, a Load or the tick, not answered yet
         self.tick_tried = False                     # Oriole tried to switch this Wavefront's server on
         self.last_ping = 0.0                        # time.time() of the last ping
+        self.other: Wavefront | None = None         # another version found running
 
     def use(self, wf: Wavefront):
-        """Drive another Wavefront (another version chosen): nothing running, nothing waited for."""
+        """Drive another Wavefront (another version chosen, or adopted as it runs), nothing closed nor started:
+        nothing known of it yet, nothing waited for."""
         self.close()
+        self.others = [o for o in self.others if o is not wf] + ([self.wf] if wf is not self.wf else [])
         self.wf = wf
         self._forget()
         self.started = None
@@ -161,8 +209,10 @@ class Driver:
     # ------------------------------------------------------------------ state
     @property
     def busy(self) -> bool:
-        """A generation running, its masks being stored, or its cleanup: the phase mask folders are Wavefront's."""
-        return self.generation is not None or self.cleanup is not None or self.storing is not None
+        """A generation running, its masks being stored, its cleanup, a switch, or a calibration: Wavefront is not
+        free."""
+        return (self.generation is not None or self.cleanup is not None or self.storing is not None
+                or self.switching is not None or self.calibrating is not None)
 
     @property
     def script_running(self) -> bool:
@@ -177,7 +227,8 @@ class Driver:
     def active(self) -> bool:
         """Something for poll() to do."""
         return (self.generation is not None or self.waiting is not None or self.cleanup is not None
-                or self.storing is not None or self.check_at is not None)
+                or self.storing is not None or self.check_at is not None or self.switching is not None
+                or self.calibrating is not None)
 
     def cleanup_left(self) -> float:
         """Seconds before the next sweep of the cleanup."""
@@ -187,6 +238,13 @@ class Driver:
         """The line under the Wavefront folder: its text, and its tone ("dim", "warn", "error" or "ok")."""
         if not self.wf.supported:
             return "Wavefront: started by hand (not Windows)", "dim"
+        s = self.switching
+        if s is not None and s.phase == "closing":
+            return f"switching to {self.wf.NAME}: closing {s.old.NAME}… ({time.time() - s.since:.0f} s)", "warn"
+        if s is not None and s.phase == "settling":
+            return f"switching to {self.wf.NAME}: {s.old.NAME} closed, starting it in a moment", "warn"
+        if self.other is not None and s is None:
+            return f"Wavefront: {self.other.NAME} is running, not {self.wf.NAME}", "error"
         if self.folder is None:
             return ("Wavefront: starting…", "warn") if self.started else ("Wavefront: not running", "dim")
         if not same_folder(self.folder, self.wf.root):
@@ -211,6 +269,10 @@ class Driver:
         proc = wf.running()
         if proc is not None:
             self.log(f"{wf.NAME} is already running (from {proc.folder})")
+            return
+        other = self._other_running()
+        if other is not None:
+            self.log(f"cannot start {wf.NAME}: {self._one_at_a_time(other)}", "error")
             return
         problem = wf.install_problem()
         if problem:
@@ -240,8 +302,10 @@ class Driver:
 
     def watch(self):
         """Every second: is Wavefront running, from which install, ready. Once it is: pinged (FIRST_CHECK_S later,
-        then every PING_EVERY_S while it does not answer), and said when it does not start."""
+        then every PING_EVERY_S while it does not answer), and said when it does not start. Another version running is
+        said (status). A switch moves on."""
         wf = self.wf
+        self.other = self._other_running()
         proc = wf.running()
         pid = proc.pid if proc else None
         if pid != self.pid:                         # closed, or another one started: a new port, a new tick
@@ -261,7 +325,7 @@ class Driver:
                 self.view.poll_soon()
         if ready:
             self.started = None
-        elif self.started is not None and proc is None and time.time() - self.started > START_TIMEOUT_S:
+        elif self.started is not None and proc is None and time.time() - self.started > wf.START_TIMEOUT_S:
             self.started = None
             self.log(f"{wf.NAME} did not start (see its own message): {wf.START_HELP}", "error")
         self.folder, self.ready = folder, ready
@@ -276,19 +340,111 @@ class Driver:
             self.ready = False
             self.watch()
 
+    # ------------------------------------------------------------------ a switch to another Wavefront
+    def switch(self, to: Wavefront, old: Wavefront | None = None):
+        """Drive ``to`` instead (the window asked first, and switches only while Wavefront is free): ``old`` (the one
+        driven so far by default) closed, its exit confirmed; SWITCH_SETTLE_S after it quit, ``to`` started; done once
+        its window is open."""
+        old = old or self.wf
+        self.use(to)
+        if not to.supported:                        # started by hand: nothing to close or start
+            return
+        now = time.time()
+        self.switching = Switch(old, now, at=now)
+        proc = old.running()
+        if proc is None:
+            self._switch_start()
+            return
+        if old.close(proc):
+            self.log(f"switching to {to.NAME}: closing {old.NAME}")
+        else:
+            self.switching.told = True
+            self.log(f"switching to {to.NAME}: {old.NAME} shows no window to close: close it by hand, Oriole waits",
+                     "warn")
+        self.view.poll_soon()
+        self.view.wavefront_changed()
+
+    def adopt(self, other: Wavefront):
+        """Drive ``other`` as it runs (found running when Oriole opens): nothing closed, nothing started."""
+        self.use(other)
+        if other.supported:
+            self.watch()
+
+    def cancel_switch(self) -> bool:
+        """Back to the Wavefront being closed, while it still runs (its exit dialog, if it shows, answered No by hand):
+        False when it is too late."""
+        s = self.switching
+        if s is None or s.phase != "closing":
+            return False
+        self.switching = None
+        self.use(s.old)
+        self.log(f"switch cancelled: {s.old.NAME} kept (if it asks to confirm its exit, answer No)", "warn")
+        self.watch()
+        self.view.masks_changed()
+        return True
+
+    def _switch_step(self):
+        """Every poll of a switch: the one closing confirmed, then waited for; the next one started, then waited for."""
+        s, now = self.switching, time.time()
+        if s.phase == "closing":
+            proc = s.old.running()
+            if proc is None:
+                s.phase, s.at = "settling", now
+                self.log(f"{s.old.NAME} closed: {self.wf.NAME} starts in {SWITCH_SETTLE_S:.0f} s")
+            else:
+                if now - s.confirmed >= CONFIRM_EVERY_S:
+                    s.confirmed = now
+                    front = s.dialog_since is not None and now - s.dialog_since >= CONFIRM_FRONT_S
+                    if s.old.confirm_close(proc, front) and s.dialog_since is None:
+                        s.dialog_since = now
+                if not s.told and now - s.since >= s.old.CLOSE_WAIT_S:
+                    s.told = True
+                    self.log(f"{s.old.NAME} has not closed: close it by hand (confirm its exit); Oriole waits, then "
+                             f"starts {self.wf.NAME}", "warn")
+            self.view.wavefront_changed()           # the seconds counted
+        elif s.phase == "settling" and now - s.at >= SWITCH_SETTLE_S:
+            self._switch_start()
+        elif s.phase == "starting" and (self.ready or (self.started is None and self.folder is None)):
+            self.switching = None                   # its window open (then pinged as usual), or it did not start (said)
+            if self.ready:
+                self.log(f"switched to {self.wf.NAME}")
+            self.view.masks_changed()
+            self.view.wavefront_changed()
+
+    def _switch_start(self):
+        s = self.switching
+        s.phase, s.at = "starting", time.time()
+        self.start()
+        if self.started is None and self.wf.running() is None:    # it cannot start (said): the switch ends there
+            self.switching = None
+            self.view.masks_changed()
+        else:
+            self.view.poll_soon()
+        self.view.wavefront_changed()
+
     def problem(self, saving: bool = False) -> str | None:
         """Why Wavefront cannot take Oriole's scripts now, logged: not running, or from another install; ``saving``
         (a generation): or saving its masks where Oriole does not wait for them."""
         if not self.wf.supported:
             return None
+        other = self._other_running()
         proc = self.wf.running()
-        if proc is None:
+        if other is not None:
+            why = self._one_at_a_time(other)
+        elif proc is None:
             why = f"{self.wf.NAME} is not running: press Start (holo Settings)"
         else:
             why = self._mismatch(proc.folder or self.wf.root, saving)
         if why:
             self.log(why, "error")
         return why
+
+    def _other_running(self) -> Wavefront | None:
+        return next((o for o in self.others if o.running() is not None), None)
+
+    def _one_at_a_time(self, other: Wavefront) -> str:
+        return (f"{other.NAME} is running, and Oriole drives {self.wf.NAME} (one Wavefront at a time on the SLM): "
+                f"switch to {other.NAME}, or close it")
 
     def _mismatch(self, folder: Path, saving: bool) -> str | None:
         """The Wavefront running from ``folder`` is not the one of the Wavefront folder; ``saving``: or it saves its
@@ -380,8 +536,10 @@ class Driver:
                 pass
 
     def poll(self):
-        """The first ping when due; Wavefront's answers; what waits for an answer too long; the generation, its masks
-        stored, or its cleanup."""
+        """A switch moved on; the first ping when due; Wavefront's answers; what waits for an answer too long; the
+        generation, its masks stored, or its cleanup."""
+        if self.switching is not None:
+            self._switch_step()
         if self.check_at is not None and time.time() >= self.check_at:
             self.check_at = None
             if self.ready and self.runs_scripts is None:
@@ -390,6 +548,8 @@ class Driver:
             self._on_answer(kind, sid, error)
         if self.waiting is not None:
             self._waiting_too_long()
+        if self.calibrating is not None:
+            self._check_calibration()
         if self.cleanup is not None:
             self._clean_up()
         elif self.storing is not None:
@@ -398,14 +558,16 @@ class Driver:
             self._check_job()
 
     def _on_answer(self, kind: str, sid: int, error: str):
-        """An answer from Wavefront: to the ping, Load or tick waiting, or to the mask being computed. Any other is
-        late (a script sent again since, or a generation stopped): nothing to do."""
+        """An answer from Wavefront: to the ping, Load, tick or calibration spot waiting, or to the mask being
+        computed. Any other is late (a script sent again since, or a generation stopped): nothing to do."""
         w = self.waiting
         if w is not None and w.sid == sid:
             self.waiting = None
             self._answering(True)
             if w.kind == "load":
                 self._loaded(w, kind, error)
+            elif w.kind == "spot":
+                self._spot_shown(w, kind, error)
             elif w.kind == "tick":
                 self.log(f"{self.wf.SERVER} ticked by Oriole: {self.wf.NAME} runs Oriole's scripts (port {self.port})")
             elif w.say:
@@ -420,9 +582,9 @@ class Driver:
                 job.answered = time.time()
 
     def _waiting_too_long(self):
-        """The ping, Load or tick waiting got no answer in time."""
+        """The ping, Load, tick or calibration spot waiting got no answer in time."""
         w, wf = self.waiting, self.wf
-        limit = {"ping": PING_WAIT_S, "tick": TICK_WAIT_S, "load": LOAD_WAIT_S}[w.kind]
+        limit = {"ping": PING_WAIT_S, "tick": TICK_WAIT_S, "load": LOAD_WAIT_S, "spot": MASK_WAIT_S}[w.kind]
         if time.time() - w.sent < limit:
             return
         taken = w.kind != "tick" or not wf.tick_waiting(w.folder)
@@ -432,6 +594,10 @@ class Driver:
             self.view.slm_changed(None)             # not known to be loaded: what the SLM shows is unknown
             self.log(f"{w.name} not loaded: Wavefront did not answer within {LOAD_WAIT_S:.0f} s "
                      f"({wf.SCRIPTS_HINT}?)", "error")
+        elif w.kind == "spot":
+            if self.calibrating is not None:
+                self._end_calibration(f"Wavefront did not answer the script of spot {self.calibrating.numbers[w.n]} "
+                                      f"within {MASK_WAIT_S:.0f} s ({wf.SCRIPTS_HINT}?)")
         elif w.kind == "tick":
             why = (f"it did not take the {wf.TICK_VIA} ({wf.TICK_NOT_TAKEN})" if not taken
                    else f"it took the {wf.TICK_VIA}, but did not answer")
@@ -448,9 +614,13 @@ class Driver:
                  mask_dir: Path):
         """Have Wavefront save one mask per spot in ``out_dir``, moved into ``mask_dir`` once all are saved. The
         window has checked everything first (problem, free, the folders, the field)."""
+        out_dir, mask_dir = Path(out_dir), Path(mask_dir)
         mask_names = [holo.mask_name(k + 1) for k in range(len(spots_um))]
-        jobs = [Job(name, self.wf.mask_script(name, x, y, diameter), holo.mask_png(out_dir, name), k)
+        jobs = [Job(name, self.wf.mask_script(name, x, y, diameter, out_dir), holo.mask_png(out_dir, name), k)
                 for k, (name, (x, y)) in enumerate(zip(mask_names, spots_um))]
+        begin = self.wf.begin_script(mask_dir)
+        if begin is not None:
+            jobs.insert(0, Job("preparation", begin, None, -1))
         self.generation = Generation(list(spots_px), spots_um, diameter, cal, fits, Path(out_dir), Path(mask_dir), jobs)
         self.view.masks_changed()                   # Generate becomes STOP, Load is disabled
         self._send_job()
@@ -458,6 +628,8 @@ class Driver:
     def stop(self):
         if self.generation is not None:
             self._abort("STOP pressed", level="warn")
+        else:
+            self.stop_calibration("STOP pressed")
 
     def _restart_fix(self) -> str:
         return f"restart {self.wf.NAME} and generate again"
@@ -471,7 +643,11 @@ class Driver:
             return
         job.sid, job.sent, job.answered = sid, time.time(), None
         again = f", attempt {job.attempt}/{MAX_ATTEMPTS}" if job.attempt > 1 else ""
-        self.log(f"Wavefront: computing {job.name} ({job.spot + 1} of {len(self.generation.spots_px)}{again})")
+        n = len(self.generation.spots_px)
+        if job.png is None:
+            self.log(f"Wavefront: getting ready for {plural(n, 'mask')}{again}")
+        else:
+            self.log(f"Wavefront: computing {job.name} ({job.spot + 1} of {n}{again})")
 
     def _check_job(self):
         """The mask being computed: answered and saved, the next one; not answered in time, sent again."""
@@ -479,6 +655,9 @@ class Driver:
         if job.answered is None:
             if now - job.sent >= MASK_WAIT_S:
                 self._retry(f"Wavefront did not run the {job.name} script within {MASK_WAIT_S:.0f} s")
+            return
+        if job.png is None:                         # the preparation: answered, done
+            self._next_job()
             return
         if not holo.mask_saved(job.png, job.sent):
             if now - job.answered >= SAVE_WAIT_S:
@@ -494,7 +673,7 @@ class Driver:
         if g.fits[job.spot] != "in":
             return True
         (x, y), d = g.spots_um[job.spot], g.diameter
-        drawn = holo.drawn_spot(g.out_dir, job.name, d)
+        drawn = holo.drawn_spot(g.out_dir, job.name)
         if drawn is None:
             return True
         if math.isnan(drawn[0]):
@@ -524,15 +703,16 @@ class Driver:
         s, now = self.storing, time.time()
         if now < s.at and not final:
             return
-        g = s.generation
-        _, left = holo.store_masks(g.out_dir, g.mask_dir, [holo.mask_name(k + 1) for k in range(len(g.spots_px))])
+        g, left = s.generation, []
+        if not same_folder(g.out_dir, g.mask_dir):  # saved elsewhere by Wavefront: moved
+            _, left = holo.store_masks(g.out_dir, g.mask_dir, [holo.mask_name(k + 1) for k in range(len(g.spots_px))])
         if left and now < s.until and not final:
             return
         self.storing = None
         if left:
             self.log(f"could not move {names(left)} into {g.mask_dir} (in use?): they are still in {g.out_dir}",
                      "error")
-        rec = holo.write_spot_record(g.mask_dir, g.spots_px, g.spots_um, g.diameter, g.cal)
+        rec = holo.write_spot_record(g.mask_dir, g.spots_px, g.spots_um, g.diameter, g.cal, self.wf.record(g.mask_dir))
         self.log(f"{plural(len(g.spots_px), 'phase mask')} saved in {g.mask_dir} (spot i = {holo.PREFIX}i, each "
                  f"checked against its drawn spot; {rec.name})")
         self.view.masks_changed()
@@ -615,13 +795,120 @@ class Driver:
             self.log(f"{w.name} is not in an up to date {holo.RECORD_NAME}: its spot cannot be shown on the image",
                      "warn")
 
+    # ------------------------------------------------------------------ a calibration
+    def calibrate(self, spots_px, spots_um, diameter: float, cal: Calibration, numbers=None) -> bool:
+        """Show each spot on the SLM in turn, computed and saved nowhere (its frames: frame()); once all are taken,
+        the calibration closest to them (autocal.measure) goes to the window (calibrated). The window has checked the
+        spots (autocal.geometry_problem): ``spots_um`` are their clicks ``spots_px`` through ``cal``. False when it
+        does not start (said)."""
+        if self.problem() or not self.free():
+            return False
+        n = len(spots_px)
+        self.calibrating = Calibrating(list(spots_px), np.asarray(spots_um, dtype=float), diameter, cal,
+                                       list(numbers or range(1, n + 1)), [[] for _ in range(n)])
+        self.log(f"calibration: {plural(n, 'spot')} shown one at a time on the SLM (computed, nothing saved), "
+                 f"{autocal.FRAMES_PER_SPOT} frames of Micro-Manager's live each")
+        self.view.masks_changed()                   # Calibrate becomes STOP; Generate and Load are refused
+        self._show_spot()
+        return self.calibrating is not None
+
+    def _show_spot(self):
+        """Have Wavefront compute the next spot onto the SLM: its frames count once it answered (_spot_shown)."""
+        c = self.calibrating
+        x, y = c.spots_um[c.k]
+        try:
+            js = self.wf.spot_script(x, y, c.diameter)
+        except NotImplementedError as e:
+            self._end_calibration(f"cannot calibrate: {e}")
+            return
+        sid, error = self._send(js)
+        if error:
+            self._end_calibration(f"cannot send the script of spot {c.numbers[c.k]}: {error}")
+            return
+        c.ready_at = None
+        self.view.slm_changed(None)                 # Wavefront computes on the SLM
+        self.waiting = Waiting("spot", sid, time.time(), n=c.k)
+        self.log(f"calibration: spot {c.numbers[c.k]} ({c.k + 1} of {len(c.spots_px)}) at ({x:.1f}, {y:.1f}) µm onto "
+                 f"the SLM")
+
+    def _spot_shown(self, w: Waiting, kind: str, error: str):
+        """A calibration spot's script answered: on the SLM (ringed where it was clicked), its frames count from
+        SLM_SETTLE_S on; failed, the calibration stops."""
+        c = self.calibrating
+        if c is None or w.n != c.k:                 # stopped meanwhile
+            return
+        if kind == "ERROR":
+            self._end_calibration(f"Wavefront: the script of spot {c.numbers[c.k]} failed ({error})")
+            return
+        c.ready_at = c.waited_from = time.time() + SLM_SETTLE_S
+        x, y = c.spots_px[c.k]
+        self.view.slm_changed({"x_px": float(x), "y_px": float(y), "diameter_um": c.diameter})
+
+    def frame(self, image, exposed_after: float):
+        """A frame of Micro-Manager's live: counted for the spot on the SLM when exposed after it was there
+        (``exposed_after``, camera.Feed). Its last one taken: the next spot, or the calibration found."""
+        c = self.calibrating
+        if c is None:
+            return
+        h, w = np.shape(image)[:2]
+        if (w, h) != EPI_SIZE:
+            self._end_calibration(f"Micro-Manager's frames are {w} x {h} px, not {EPI_SIZE[0]} x {EPI_SIZE[1]}: bin "
+                                  f"them 2x2 in Micro-Manager")
+            return
+        if c.ready_at is None or exposed_after < c.ready_at:
+            return
+        c.frames[c.k].append(np.asarray(image, dtype=np.float32))
+        c.waited_from = time.time()
+        if len(c.frames[c.k]) < autocal.FRAMES_PER_SPOT:
+            return
+        c.k += 1
+        if c.k < len(c.spots_px):
+            self._show_spot()
+        else:
+            self._finish_calibration()
+
+    def _check_calibration(self):
+        """No frame counted for FRAME_WAIT_S: the calibration stops."""
+        c = self.calibrating
+        if c.ready_at is not None and time.time() - c.waited_from > FRAME_WAIT_S:
+            self._end_calibration(f"no frame of Micro-Manager's live counted for spot {c.numbers[c.k]} within "
+                                  f"{FRAME_WAIT_S:.0f} s (Live on? the camera stuck? its exposure too long?)")
+
+    def _finish_calibration(self):
+        """Every spot's frames taken: each spot found on them and the calibration closest to them (autocal.measure),
+        said, then given to the window."""
+        c = self.calibrating
+        try:
+            result = autocal.measure(c.frames, c.spots_px, c.spots_um, c.diameter, c.cal, c.numbers)
+        except (ValueError, np.linalg.LinAlgError) as e:
+            self._end_calibration(f"calibration: nothing found ({e})")
+            return
+        self.calibrating = None
+        for text, level in result.lines():
+            self.log(text, level)
+        self.view.masks_changed()
+        self.view.calibrated(result if result.cal is not None else None)
+
+    def _end_calibration(self, why: str, level: str = "error"):
+        """The calibration stops, the holo calibration unchanged (said); the window puts the shutter and Live back."""
+        self.calibrating = None
+        self.log(f"{why}: calibration stopped, the holo calibration unchanged", level)
+        self.view.masks_changed()
+        self.view.calibrated(None)
+
+    def stop_calibration(self, why: str):
+        """The calibration running stops (STOP, Live switched off...)."""
+        if self.calibrating is not None:
+            self._end_calibration(why, "warn")
+
     # ------------------------------------------------------------------ the end
     def close(self):
-        """Oriole closes (or drives another Wavefront): a generation aborted, its cleanup or its storing done now, a
-        tick not taken undone, the connection closed."""
-        self.check_at = None
+        """Oriole closes (or drives another Wavefront): a generation aborted or a calibration stopped, a cleanup or a
+        storing done now, a tick not taken undone, the connection closed; a switch under way left where it is."""
+        self.check_at, self.switching = None, None
         if self.generation is not None:
             self._abort("window closed", level="warn")
+        self.stop_calibration("window closed")
         if self.cleanup is not None:
             self._clean_up(wait=False)
         if self.storing is not None:

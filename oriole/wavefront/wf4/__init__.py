@@ -8,8 +8,7 @@ import datetime as _dt
 import html
 from pathlib import Path
 
-from .. import winproc
-from ..base import Process, Wavefront
+from ..base import Wavefront
 from . import link, program, scripts
 
 
@@ -20,6 +19,9 @@ class WavefrontIV(Wavefront):
     ROOT_KEY = "wfd_root"
     ROOT_TIP = f"the Wavefront IV install: {program.LAUNCHER} and {program.OUTPUT_FOLDER}\\"
     LAUNCHER = program.LAUNCHER
+    PROCESS = program.CORE
+    WINDOW_TITLE = program.WINDOW_TITLE
+    EXIT_DIALOG = program.EXIT_DIALOG
     OUTPUT_FOLDER = program.OUTPUT_FOLDER
     SERVER = "Tcp server"
     SCRIPTS_HINT = 'tick "Tools → Script engine → Tcp server" in Wavefront IV'
@@ -32,12 +34,6 @@ class WavefrontIV(Wavefront):
         return link.Wavefront4Link()
 
     # ------------------------------------------------------------------ the program
-    def running(self) -> Process | None:
-        return winproc.running([program.CORE]).get(program.CORE.lower())
-
-    def window_open(self, pid: int) -> bool:
-        return winproc.window_open(pid, program.WINDOW_TITLE)
-
     def install_problem(self, folder=None) -> str | None:
         return program.install_problem(folder or self.root)
 
@@ -55,11 +51,15 @@ class WavefrontIV(Wavefront):
         return program.saves_in()
 
     # ------------------------------------------------------------------ its scripts
-    def mask_script(self, name: str, x_um: float, y_um: float, diameter_um: float) -> str:
+    def mask_script(self, name: str, x_um: float, y_um: float, diameter_um: float, out_dir: Path) -> str:
+        """Saved in its GeneratedPhasemasks (``out_dir``): no script command sets where."""
         return scripts.mask_script(name, x_um, y_um, diameter_um)
 
     def load_script(self, png) -> str:
         return scripts.load_script(png)
+
+    def spot_script(self, x_um: float, y_um: float, diameter_um: float) -> str:
+        return scripts.spot_script(x_um, y_um, diameter_um)
 
     # ------------------------------------------------------------------ its Tcp server, ticked by Oriole
     def tick(self, folder) -> int:
@@ -86,8 +86,12 @@ ticked, which it does not remember: once it is ready Oriole pings it, and if it 
 itself with a one-line script dropped in its <code>{program.SCRIPT_DIR}</code> folder (Wavefront starts in auto-load
 mode, which Start sets); <b>Check</b> ticks it again if it does not answer. If that cannot be done, tick it by hand.<br>
 <b>Start</b> starts it in auto-load mode and saving its masks in its <code>{program.OUTPUT_FOLDER}</code> (set in its
-settings, <code>%APPDATA%\\wfdIV\\{program.INI_PATH.name}</code>). Opened by hand after a reinstall, it may still save
-them in the old install's folder.</p>
+settings, <code>%APPDATA%\\wfdIV\\{program.INI_PATH.name}</code>): no script command sets where it saves, so Oriole
+moves the checked masks into the session's folder once a generation is done (a folder changed meanwhile applies to the
+next generation). Opened by hand, it must run from the Wavefront folder and save its masks in its
+<code>{program.OUTPUT_FOLDER}</code> (after a reinstall it may still save them in the old one): otherwise Generate says
+so and sends nothing (close it and press Start). Closing it asks to confirm (<i>{program.EXIT_DIALOG}</i>): when you
+switch to another Wavefront, Oriole answers yes.</p>
 """
 
     def reinstall_html(self) -> str:

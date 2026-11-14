@@ -185,7 +185,7 @@ class FakeSource:
     """MicroManager as Feed uses it: a live mode, frames counted, failures and a frozen camera on demand."""
 
     def __init__(self, live=False, settings=("2x2", 1000.0)):
-        self.mm_live, self.settings_, self.n = live, settings, 0
+        self.mm_live, self.settings_, self.n, self.look_ = live, settings, 0, None
         self.calls, self.fail, self.frozen = [], 0, False
 
     def shown(self):
@@ -193,6 +193,9 @@ class FakeSource:
 
     def settings(self):
         return self.settings_
+
+    def look(self):
+        return self.look_
 
     def snap(self):
         self.n += 1
@@ -216,8 +219,10 @@ class FakeSource:
 
 class Recorder:
     def __init__(self, feed):
-        self.frames, self.kinds, self.notes, self.ended = [], [], [], []
-        feed.frame.connect(lambda image, kind: (self.frames.append(int(image[0, 0])), self.kinds.append(kind)))
+        self.frames, self.kinds, self.afters, self.notes, self.ended, self.looks = [], [], [], [], [], []
+        feed.frame.connect(lambda image, kind, after: (self.frames.append(int(image[0, 0])), self.kinds.append(kind),
+                                                       self.afters.append(after)))
+        feed.look.connect(self.looks.append)
         feed.note.connect(lambda text, level: self.notes.append((text, level)))
         feed.ended.connect(lambda text, level: self.ended.append((text, level)))
 
@@ -308,6 +313,114 @@ def test_feed_says_a_frozen_or_silent_camera(qapp, monkeypatch):
     wait_for(lambda: rec.ended)
     assert rec.ended == [("no frame from Micro-Manager's live within 0 s: Live off", "error")] and src.calls == [
         True, False]
+
+
+def test_feed_dates_live_frames_from_the_read_before(qapp, monkeypatch):
+    """A live frame was exposed after the read before the one that brought it began, minus an exposure and
+    READOUT_S (what the automatic calibration counts on); not known (0.0) for the first one, a Snap or an Update."""
+    monkeypatch.setattr(camera, "LIVE_PERIOD_S", 0.01)
+    monkeypatch.setattr(camera, "SETTINGS_EVERY_S", 0.05)
+    src = FakeSource(settings=("2x2", 1000.0))
+    feed = Feed(src)
+    rec = Recorder(feed)
+    feed.set_live(True)
+    wait_for(lambda: len(rec.frames) >= 3)
+    assert rec.afters[0] == 0.0 and all(a > 0 for a in rec.afters[1:]) and rec.afters[1:] == sorted(rec.afters[1:])
+
+    def dated_after_release(exposure_s):
+        """No new frame for a while, reads going on, then one: dated from the last read that did not find it."""
+        src.frozen = True
+        time.sleep(0.1)
+        frozen_n, released = src.n, time.time()
+        src.frozen = False
+        wait_for(lambda: frozen_n + 1 in rec.frames)
+        read_before = rec.afters[rec.frames.index(frozen_n + 1)] + exposure_s + camera.READOUT_S
+        assert released - 0.1 < read_before < released + 0.01
+    dated_after_release(1.0)
+
+    # the exposure changed in Micro-Manager during the live: read again, said, and the frames dated with it
+    src.settings_ = ("2x2", 300.0)
+    wait_for(lambda: len(rec.notes) == 2)
+    assert rec.notes[-1][0].startswith("Micro-Manager camera: binning 2x2, 300 ms")
+    dated_after_release(0.3)
+
+    feed.set_live(False)
+    feed.snap()
+    wait_for(lambda: rec.kinds[-1] == "snap")
+    feed.show()
+    wait_for(lambda: rec.kinds[-1] == "shown")
+    assert rec.afters[-2:] == [0.0, 0.0]
+    feed.close()
+
+
+def test_feed_says_how_micro_manager_shows_its_images(qapp, monkeypatch):
+    """Micro-Manager's display settings read with the camera settings: at a Snap, as Live starts and during it; said
+    when they change only, before the frames they apply to; none (no window) says nothing."""
+    monkeypatch.setattr(camera, "LIVE_PERIOD_S", 0.005)
+    monkeypatch.setattr(camera, "SETTINGS_EVERY_S", 0.02)
+    src = FakeSource()
+    feed = Feed(src)
+    rec = Recorder(feed)
+    feed.snap()
+    wait_for(lambda: rec.frames)
+    assert rec.looks == []                              # no Snap/Live window in Micro-Manager
+    stretched = camera.Look(True, 0.0, 180.0, 295.0, 0.63)
+    src.look_ = stretched
+    feed.snap()
+    wait_for(lambda: len(rec.frames) == 2)
+    assert rec.looks == [stretched]
+    feed.set_live(True)
+    wait_for(lambda: len(rec.frames) > 10)
+    assert rec.looks == [stretched]                     # unchanged: said once
+    by_hand = camera.Look(False, 0.0, 100.0, 400.0, 1.0)
+    src.look_ = by_hand
+    wait_for(lambda: len(rec.looks) == 2)
+    assert rec.looks[-1] == by_hand
+    feed.close()
+
+
+def test_micro_managers_display_settings_read(monkeypatch):
+    """MicroManager.look over the bridge: Micro-Manager 2's display settings, nothing changed; None without its
+    window or when they cannot be read."""
+    class Settings:
+        def is_autostretch_enabled(self):
+            return True
+
+        def get_autoscale_ignored_percentile(self):
+            return 0.1
+
+        def get_channel_settings(self, k):
+            return self
+
+        def get_component_settings(self, k):
+            return self
+
+        def get_scaling_minimum(self):
+            return 180
+
+        def get_scaling_maximum(self):
+            return 295
+
+        def get_scaling_gamma(self):
+            return 0.63
+
+    class Display:
+        def get_display_settings(self):
+            return Settings()
+
+    class Live:
+        display = Display()
+
+        def get_display(self):
+            return self.display
+    mm = MicroManager()
+    live = Live()
+    monkeypatch.setattr(mm, "_connect", lambda: (None, live))
+    assert mm.look() == camera.Look(True, 0.1, 180.0, 295.0, 0.63)
+    live.display = None
+    assert mm.look() is None
+    live.display = object()                             # settings not readable (another Micro-Manager)
+    assert mm.look() is None
 
 
 def test_feed_request_during_a_snap_comes_right_after(qapp):

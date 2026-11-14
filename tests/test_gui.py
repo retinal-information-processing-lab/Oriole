@@ -11,17 +11,18 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pg = pytest.importorskip("pyqtgraph")
-from PyQt6 import QtCore, QtGui, QtWidgets  # noqa: E402
+from PyQt6 import QtCore, QtGui, QtTest, QtWidgets  # noqa: E402
 
 from oriole.binfile import read_header  # noqa: E402
-from oriole.camera import CameraError  # noqa: E402
+from oriole.calibration import Calibration  # noqa: E402
+from oriole.camera import CameraError, Look  # noqa: E402
 from oriole.config import Config  # noqa: E402
 from oriole.gui import MainWindow, apply_dark_theme  # noqa: E402
 from oriole import driver, holo, wavefront  # noqa: E402
 from oriole.shutter import ShutterError  # noqa: E402
 from oriole.wavefront import Process, WavefrontIV, qtini  # noqa: E402
 from oriole.wavefront.wf4.scripts import EMPTY_LIST  # noqa: E402
-from tests.conftest import EXISTING_BIN, FakeLink  # noqa: E402
+from tests.conftest import EXISTING_BIN, FakeLink, spot_frame  # noqa: E402
 from tests.test_camera import wait_for  # noqa: E402
 
 
@@ -85,6 +86,15 @@ def _raw_src(path, x_um, y_um, diameter_um, um_px=0.652, size=576):
     yy, xx = np.mgrid[0:size, 0:size]
     cx, cy = size / 2 + x_um / um_px - 0.5, size / 2 - y_um / um_px - 0.5
     imageio.imwrite(path, ((np.hypot(xx - cx, yy - cy) <= diameter_um / um_px / 2) * 255).astype(np.uint8))
+
+
+def _click_image(w, x: float, y: float):
+    """A real left click on the image at (x, y) px, through pyqtgraph's scene as on the rig."""
+    QtWidgets.QApplication.processEvents()
+    pos = w.view.mapFromScene(w.view.vb.mapViewToScene(QtCore.QPointF(x, y)))
+    QtTest.QTest.mouseClick(w.view.viewport(), QtCore.Qt.MouseButton.LeftButton,
+                            QtCore.Qt.KeyboardModifier.NoModifier, pos)
+    QtWidgets.QApplication.processEvents()
 
 
 def _simulate_wavefront(w, drawn_at=None, out=None, save=True) -> str:
@@ -584,6 +594,15 @@ def test_loaded_mask_spot_is_ringed(window, monkeypatch):
     w.clear()                                           # spots edited: the ring stays where Pattern2 was clicked
     assert [tuple(p.pos()) for p in w.view.slm_item.points()] == [(300.0, 200.0)]
 
+    # a left click inside the ring hides it (here only: nothing sent), and adds no spot; the next one there does
+    sent = len(w.wf.link.sent)
+    _click_image(w, 305.0, 205.0)
+    assert len(w.view.slm_item.points()) == 0 and not w.view.slm_label.isVisible() and w.slm_spot is None
+    assert w.spots == [] and log().splitlines()[-1].endswith("SLM ring hidden: the SLM still holds its mask")
+    _click_image(w, 305.0, 205.0)
+    assert len(w.spots) == 1 and np.allclose(w.spots[0], (305.0, 205.0), atol=1.0) and len(w.wf.link.sent) == sent
+    w.clear()
+
     # a mask made again since the record (e.g. by DHgui): loaded, but no ring
     t = (w.mask_dir / "Pattern_spots.json").stat().st_mtime + 60
     os.utime(w.mask_dir / "Pattern2_000.algoPhp.png", (t, t))
@@ -943,6 +962,9 @@ def test_micro_manager_snap_and_live(window, monkeypatch):
         def settings(self):
             return "2x2", 100.0
 
+        def look(self):                                 # its window: a range set by hand, a gamma
+            return Look(False, 0.0, 100.0, 300.0, 0.63)
+
         def snap(self):
             if self.error:
                 raise CameraError(self.error)
@@ -969,6 +991,8 @@ def test_micro_manager_snap_and_live(window, monkeypatch):
     wait_for(lambda: w.image is not None)
     assert "image Micro-Manager snap: 672 x 512 px" in log() and w.btn_snap.isEnabled() and w.lbl_image_warning.isHidden()
     assert "Micro-Manager camera: binning 2x2, 100 ms (epi images: 2x2, 1000 ms; set them in Micro-Manager)" in log()
+    item = w.view.image_item                            # shown as Micro-Manager shows it: its range, its gamma
+    assert list(item.levels) == [100.0, 300.0] and item.lut is not None and item.lut[128] > 128
     w._on_click(100.0, 100.0, False)
 
     # live: Micro-Manager's, its frames one after the other, logged once, the spots kept
@@ -1098,9 +1122,9 @@ def test_tcp_version_session_phase_mask_folder(qapp, tmp_path, monkeypatch):
     w = MainWindow(cfg, config_path=tmp_path / "cfg.json")
     log = w.log_view.toPlainText
     assert w.windowTitle() == "Oriole TCP"
-    actions = w.wavefront_actions
-    assert actions["IV"].isChecked() and not actions["V"].isEnabled()           # V: not ready yet
-    assert actions["IV"].text() == "Wavefront IV (TCP)" and not hasattr(w, "btn_sweep_scripts")    # no script folder
+    sides = w.wf_switch.buttons                         # the switch IV | V, no menu
+    assert sides["IV"].isChecked() and not sides["V"].isEnabled() and sides["V"].toolTip() == "not ready yet"
+    assert sides["IV"].text() == "Wavefront IV" and not w.menuBar().actions() and not hasattr(w, "btn_sweep_scripts")
 
     # nothing asked when Oriole opens; Generate green, the folder's broom and 📂 off until it is chosen
     QtWidgets.QApplication.processEvents()
@@ -1139,31 +1163,243 @@ def test_tcp_version_session_phase_mask_folder(qapp, tmp_path, monkeypatch):
     w.close()
 
 
-def test_another_wavefront_chosen(qapp, tmp_path, monkeypatch):
-    """A second version ready (as Wavefront V will be): chosen in the Wavefront menu, the window and the driver follow
-    it, from its own install folder; not while one of Oriole's scripts runs."""
+def test_switch_between_wavefronts(qapp, tmp_path, monkeypatch):
+    """The switch IV | V (V ready here, as it will be): refused while Wavefront is busy, asks first, closes the one
+    running (its exit dialog answered, typed in it if it ignores the keys, by hand after a while), waits, starts the
+    other; clicked back while closing: cancelled. Oriole opening again opens the last one used, and asks when the
+    other one runs."""
     from tests.test_driver import Pretend
+    pids, closed, confirmed, started = {}, [], [], []      # the Wavefronts running on a pretend PC, what was done
 
-    class Other(Pretend):
-        KEY, NAME, ROOT_KEY, ROOT_TIP = "V", "Wavefront T", "wfd5_root", "the Wavefront T install"
-    monkeypatch.setattr("oriole.wavefront.winproc.SUPPORTED", False)
-    monkeypatch.setitem(wavefront.VERSIONS, "V", Other)
-    cfg = Config(wfd_root=str(tmp_path / "wfd"), wfd5_root=str(tmp_path / "wfdT"), start_wavefront=False)
-    w = MainWindow(cfg, config_path=tmp_path / "cfg.json")
-    log = w.log_view.toPlainText
-    assert w.wf.KEY == "IV" and w.wavefront_actions["V"].isEnabled() and not w.btn_reinstall_help.isHidden()
-    w.wf.link.runs = False                              # a Load not answered yet: not now
-    w.driver.waiting = driver.Waiting("load", 1, 0.0)
-    w.wavefront_actions["V"].trigger()
-    assert w.wf.KEY == "IV" and w.wavefront_actions["IV"].isChecked() and "not now" in log().splitlines()[-1]
-    w.driver.waiting = None
-    w.wavefront_actions["V"].trigger()
-    assert isinstance(w.wf, Other) and w.driver.wf is w.wf and log().splitlines()[-1].endswith("Wavefront T chosen")
-    assert w.edit_wfd_root.edit.text() == str(tmp_path / "wfdT") and w.btn_reinstall_help.isHidden()
-    assert json.loads((tmp_path / "cfg.json").read_text())["wavefront"] == "V"
-    assert w.driver.ready and w.lbl_wavefront.text() == "Wavefront: running" and w.wf_timer.isActive()
-    w.edit_wfd_root._set(str(tmp_path / "wfdT2"))      # its folder, not Wavefront IV's
-    assert (w.config.wfd5_root, w.config.wfd_root) == (str(tmp_path / "wfdT2"), str(tmp_path / "wfd"))
-    w.show_help()
-    assert "Wavefront T" in w.dialogs["Oriole help"].findChild(QtWidgets.QTextBrowser).toPlainText()
+    class Fake(Pretend):
+        def running(self):
+            return Process(pids[self.KEY], self.root) if self.KEY in pids else None
+
+        def close(self, proc):
+            closed.append(self.KEY)
+            return True
+
+        def confirm_close(self, proc, front=False):
+            confirmed.append((self.KEY, front))
+            return True
+
+        def install_problem(self, folder=None):
+            return None
+
+        def start(self):
+            started.append(self.KEY)
+            pids[self.KEY] = 10 + len(started)
+            return ""
+
+    class IV(Fake):
+        KEY, NAME, ROOT_KEY, ROOT_TIP = "IV", "Wavefront IV", "wfd_root", "the IV install"
+
+    class V(Fake):
+        KEY, NAME, ROOT_KEY, ROOT_TIP = "V", "Wavefront V", "wfd5_root", "the V install"
+    monkeypatch.setitem(wavefront.VERSIONS, "IV", IV)
+    monkeypatch.setitem(wavefront.VERSIONS, "V", V)
+    asked, answers = [], {}
+
+    def choose(self, title, text, choices):
+        if title not in answers:
+            pytest.fail(f"dialog: {title}")
+        asked.append((title, text, choices))
+        return answers[title]
+    monkeypatch.setattr(MainWindow, "_choose", choose)
+    cfg_path = tmp_path / "cfg.json"
+    cfg = Config(wfd_root=str(tmp_path / "wfd"), wfd5_root=str(tmp_path / "wfdV"), start_wavefront=False)
+    pids["IV"] = 1
+    w = MainWindow(cfg, config_path=cfg_path)
+    d, log = w.driver, w.log_view.toPlainText
+    last = lambda: log().splitlines()[-1]                           # noqa: E731
+    assert w.wf.KEY == "IV" and d.ready and w.wf_switch.buttons["V"].isEnabled()
+
+    # Wavefront busy (a Load not answered): not now
+    d.waiting = driver.Waiting("load", 1, 0.0)
+    w.wf_switch.buttons["V"].click()
+    assert w.wf.KEY == "IV" and w.wf_switch.current == "IV" and w.wf_switch.buttons["IV"].isChecked()
+    assert last().endswith("not now: Wavefront is running Oriole's last script") and not asked
+    d.waiting = None
+
+    # asks first; Cancel: nothing
+    title = "Switch to Wavefront V"
+    answers[title] = None
+    w.wf_switch.buttons["V"].click()
+    assert "Oriole closes Wavefront IV (the patterns it holds are lost" in asked[-1][1]
+    assert asked[-1][2] == {"switch": "Close Wavefront IV, start Wavefront V"} and last().endswith("still Wavefront IV")
+    assert w.wf.KEY == "IV" and not closed
+
+    # yes: Wavefront IV closed, its exit dialog answered; nothing else meanwhile; clicked back: cancelled
+    answers[title] = "switch"
+    w.wf_switch.buttons["V"].click()
+    assert closed == ["IV"] and w.wf.KEY == "V" and d.wf is w.wf and w.wf_switch.current == "V"
+    assert json.loads(cfg_path.read_text())["wavefront"] == "V" and d.switching.phase == "closing"
+    assert w.lbl_wavefront.text().startswith("switching to Wavefront V: closing Wavefront IV…")
+    assert not w.btn_generate.isEnabled() and not w.btn_wavefront.isEnabled()
+    w.poll()
+    assert confirmed == [("IV", False)]
+    w.generate()
+    assert last().endswith("not now: switching to Wavefront V")
+    w.wf_switch.buttons["IV"].click()
+    assert w.wf.KEY == "IV" and d.switching is None and "switch cancelled: Wavefront IV kept" in last()
+    assert w.btn_generate.isEnabled()
+
+    # again; it ignores the keys sent: typed in its dialog; still there: closed by hand
+    w.wf_switch.buttons["V"].click()
+    w.poll()
+    d.switching.dialog_since -= driver.CONFIRM_FRONT_S
+    d.switching.confirmed -= driver.CONFIRM_EVERY_S
+    w.poll()
+    assert confirmed[-1] == ("IV", True)
+    d.switching.since -= IV.CLOSE_WAIT_S
+    w.poll()
+    assert "Wavefront IV has not closed: close it by hand (confirm its exit); Oriole waits" in last()
+
+    # it quits: Wavefront V started a moment later, done once its window is open
+    del pids["IV"]
+    w.poll()
+    assert d.switching.phase == "settling" and last().endswith("Wavefront IV closed: Wavefront V starts in 2 s")
+    d.switching.at -= driver.SWITCH_SETTLE_S
+    w.poll()
+    assert started == ["V"] and d.switching.phase == "starting" and "starting Wavefront V" in last()
+    d.watch()
+    w.poll()
+    assert d.switching is None and "switched to Wavefront V" in log() and w.btn_generate.isEnabled()
+    assert w.edit_wfd_root.edit.text() == str(tmp_path / "wfdV")
     w.close()
+
+    # Oriole opening again: the last one used, started
+    del pids["V"]
+    w2 = MainWindow(Config.load(cfg_path), config_path=cfg_path)
+    assert w2.wf.KEY == "V" and w2.wf_switch.current == "V"
+    w2.config.start_wavefront = True
+    w2.close()
+    w3 = MainWindow(Config(**{**w2.config.to_dict(), "start_wavefront": True}), config_path=cfg_path)
+    QtWidgets.QApplication.processEvents()
+    assert started[-1] == "V"
+    w3.close()
+
+    # ... while the other one runs: asked; use it, or close it and start the last one
+    pids.clear()
+    pids["IV"] = 5
+    answers["Another Wavefront is running"] = "use"
+    w4 = MainWindow(Config.load(cfg_path), config_path=cfg_path)
+    QtWidgets.QApplication.processEvents()
+    assert asked[-1][2] == {"use": "Use Wavefront IV", "switch": "Close Wavefront IV, start Wavefront V"}
+    assert w4.wf.KEY == "IV" and w4.wf_switch.current == "IV" and json.loads(cfg_path.read_text())["wavefront"] == "IV"
+    w4.close()
+    cfg_v = Config.load(cfg_path)
+    cfg_v.wavefront = "V"
+    answers["Another Wavefront is running"] = "switch"
+    w5 = MainWindow(cfg_v, config_path=cfg_path)
+    QtWidgets.QApplication.processEvents()
+    assert w5.wf.KEY == "V" and w5.driver.switching.old.KEY == "IV" and closed[-1] == "IV"
+    w5.close()
+
+
+TRUE = Calibration(0.06, -2.48, 0.5, 0.6395, -0.6355)         # where the rig puts the spots
+PLACED = Calibration(-1.0, -1.3, 0.0, 0.64, -0.66)            # the holo calibration typed in at first
+FIVE = [(154.6, 129.6), (535.6, 141.8), (212.3, 359.6), (511.3, 402.1), (337.5, 253.3)]
+
+
+class SpotCamera:
+    """Micro-Manager as camera.Feed uses it, on a 1 ms exposure, its live showing the spot of the last script sent to
+    Wavefront where TRUE puts it; none for the spots asked at the µm (as sent) in ``dark``."""
+
+    def __init__(self, link):
+        self.link, self.mm_live, self.dark, self.rng = link, False, set(), np.random.default_rng(7)
+
+    def settings(self):
+        return "2x2", 1.0
+
+    def look(self):
+        return None
+
+    def live_on(self):
+        return self.mm_live
+
+    def set_live(self, on):
+        self.mm_live = on
+
+    def last_frame(self):
+        js = self.link.sent[-1] if self.link.sent else ""
+        m = re.search(r"drawSpot\(([-\d.]+),([-\d.]+),[-\d.]+\);", js)
+        spots = []
+        if m and "saveProfile" not in js and m.groups() not in self.dark:
+            spots = list(TRUE.from_um([(float(m.group(1)), float(m.group(2)))], (512, 672)))
+        radii = (5 / abs(TRUE.stretch_x), 5 / abs(TRUE.stretch_y))
+        return np.clip(spot_frame(spots, radii, self.rng), 0, 65535).astype(np.uint16)
+
+    snap = shown = last_frame
+
+
+def test_calibration_with_the_camera(window, monkeypatch):
+    w = window
+    log = w.log_view.toPlainText
+    monkeypatch.setattr("oriole.camera.LIVE_PERIOD_S", 0.005)
+    monkeypatch.setattr("oriole.camera.READOUT_S", 0.0)
+    monkeypatch.setattr("oriole.driver.SLM_SETTLE_S", 0.0)
+    w.feed.source = cam = SpotCamera(w.wf.link)
+    w.set_image(np.zeros((512, 672), np.float32))
+    w.holo_box.set_calibration(PLACED)
+    for x, y in FIVE[:4]:
+        w._on_click(x, y, False)
+
+    # 4 spots: refused, nothing sent, the shutter and Live left alone
+    sent = len(w.wf.link.sent)
+    w.btn_calibrate.click()
+    assert ("not calibrating: 4 spots in the SLM field: 5 at least, spread over it (its corners and centre)"
+            in log()) and len(w.wf.link.sent) == sent and not w.shutter.is_open and not w.btn_live.isChecked()
+
+    # 5: each shown in turn, found on the live, the calibration typed in; the shutter and Live put back
+    w._on_click(*FIVE[4], False)
+    w.btn_calibrate.click()
+    assert w.driver.calibrating and w.shutter.is_open and w.btn_live.isChecked() and cam.mm_live
+    assert w.btn_calibrate.text() == "■ STOP CALIBRATION" and not w.btn_generate.isEnabled()
+    assert not w.btn_load_mask.isEnabled()
+    wait_for(lambda: w.driver.calibrating is None, timeout=30)
+    cal = w.config.holo
+    assert abs(cal.x_um - TRUE.x_um) < 0.3 and abs(cal.y_um - TRUE.y_um) < 0.3 and abs(cal.rot_deg - 0.5) < 0.15
+    assert abs(cal.stretch_x - TRUE.stretch_x) < 0.003 and abs(cal.stretch_y - TRUE.stretch_y) < 0.003
+    assert w.holo_box.calibration() == cal and json.loads(w.config_path.read_text())["holo_cal"] == cal.to_dict()
+    assert not w.shutter.is_open and not w.btn_live.isChecked()
+    assert "holo calibration set: X " in log() and "generate them again" in log() and "shutter closed" in log()
+    assert w.btn_calibrate.text() == "Calibrate with the camera" and w.btn_generate.isEnabled()
+    assert not any(w.mask_dir.iterdir()) and not any(Path(w.wf.output_dir).iterdir())     # nothing saved
+    spots_sent = [js for js in w.wf.link.sent[sent:] if "drawSpot" in js]
+    assert len(spots_sent) == 5 and not any("saveProfile" in js for js in spots_sent)
+
+    # STOP, or Live switched off: stopped, nothing changed, the shutter and Live put back
+    for stop in (w.btn_calibrate.click, w.btn_live.click):
+        w.btn_calibrate.click()
+        assert w.driver.calibrating and w.shutter.is_open
+        stop()
+        assert w.driver.calibrating is None and not w.shutter.is_open and not w.btn_live.isChecked()
+        assert w.config.holo == cal
+        w.poll()                                        # the answer of the spot's script, read
+    assert "STOP pressed: calibration stopped, the holo calibration unchanged" in log()
+    assert "Live switched off: calibration stopped, the holo calibration unchanged" in log()
+
+    # a spot never seen: asked before applying (kept, then applied)
+    asked = w.config.holo.to_um(FIVE, (512, 672))[2]
+    cam.dark = {(f"{asked[0]:.4f}", f"{asked[1]:.4f}")}
+    for answer in ("keep", "apply"):
+        w.answers["Calibration found, not for every spot"] = answer
+        w.btn_calibrate.click()
+        wait_for(lambda: w.driver.calibrating is None, timeout=30)
+        assert w.asked[-1][1].startswith("Only 4 of 5 spots seen (not seen: spot 3).\n\nFound: X ")
+    assert "holo calibration kept as it was (only 4 of 5 spots seen (not seen: spot 3))" in log()
+    assert log().count("holo calibration set: X ") == 2 and not w.shutter.is_open and not w.btn_live.isChecked()
+
+
+def test_an_image_shown_as_micro_manager_shows_it(window):
+    w = window
+    item = w.view.image_item
+    img = np.full((512, 672), 200.0, np.float32)
+    img[10, 10], img[20, 20] = 1000.0, 150.0
+    w.set_image(img, "Micro-Manager snap", look=Look(True, 0.0, 0.0, 0.0, 0.63))    # autostretch, nothing left out
+    assert list(item.levels) == [150.0, 1000.0] and item.lut is not None
+    w.set_image(img, "Micro-Manager snap", look=Look(True, 1.0, 0.0, 0.0, 1.0))     # 1 % left out at each end
+    assert list(item.levels) == [200.0, 201.0] and item.lut is None                 # a flat image: one count wide
+    w.set_image(img, "experiment.tif")                  # a file: from its darkest to its brightest pixel, no gamma
+    assert list(item.levels) == [150.0, 1000.0] and item.lut is None

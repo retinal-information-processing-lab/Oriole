@@ -9,8 +9,9 @@ Every install shares the settings in %APPDATA%\\wfdIV\\wfdIV.ini (a QSettings in
 and written when it starts and exits. As tried on the rig, ``[mainSettings] rootPath`` there is the folder it saves
 the masks in, and ``[scriptEngine] autoload`` makes it start running the scripts dropped in its ``script`` folder (as
 Plerion and Oriole's script version need): both set before Oriole starts it. Its "Tcp server", which Oriole needs, is
-not remembered: Oriole ticks it with a script dropped in that folder (drop_script). Closing Wavefront asks to confirm:
-Oriole never does.
+not remembered: Oriole ticks it with a script dropped in that folder (drop_script). Closing its window asks to
+confirm (a dialog "wfdIVCore", Enter: yes; it then saves its settings): Oriole closes it only when the user switches
+to another Wavefront.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from .. import qtini, winproc
 LAUNCHER = "wfdIV.exe"
 CORE = "wfdIVCore.dll"
 WINDOW_TITLE = "Wavefront Designer IV"      # its main window, open once it is ready
+EXIT_DIALOG = "wfdIVCore"                   # the dialog confirming its exit when its window is closed (Enter: yes)
 OUTPUT_FOLDER = "GeneratedPhasemasks"       # in the install: where it saves the masks (made by hand: the zip has none)
 INI_PATH = Path(os.environ.get("APPDATA", Path.home())) / "wfdIV" / "wfdIV.ini"
 INSTALL_ZIP = Path.home() / "Documents" / "wfdIV.ifta2D-181220.00.zip"         # what an install is made from

@@ -11,6 +11,7 @@ from __future__ import annotations
 import socket
 import threading
 import time
+from dataclasses import dataclass
 
 import numpy as np
 from PyQt6 import QtCore
@@ -22,10 +23,24 @@ LIVE_PERIOD_S = 0.25                # live: a frame read 4 times a second at mos
 MAX_FAILURES = 3                    # live: frames failing in a row before giving up
 FROZEN_S = 5.0                      # live: the same frame for this long (plus 2 exposures) is said: camera stuck?
 FIRST_FRAME_S = 5.0                 # live just switched on: its first frame awaited this long
+SETTINGS_EVERY_S = 2.0              # live: the camera settings read again this often (the exposure dates the frames)
+READOUT_S = 0.1                     # live: a frame read out and handed to Micro-Manager within this long (margin)
 
 
 class CameraError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class Look:
+    """How Micro-Manager's Snap/Live window shows its images, for Oriole to show them alike: stretched from the darkest
+    to the brightest pixel (``ignored`` % of them left out at each end) or a fixed range, then a gamma. The default:
+    stretched from the darkest to the brightest pixel, no gamma (an image loaded from a file)."""
+    stretch: bool = True                # Micro-Manager's autostretch
+    ignored: float = 0.0                # ... % of the pixels left out at each end
+    low: float = 0.0                    # its fixed range, without autostretch
+    high: float = 0.0
+    gamma: float = 1.0
 
 
 def server_listening(port: int = PORT) -> bool:
@@ -99,6 +114,23 @@ class MicroManager:
             return np.asarray(image.get_raw_pixels()).reshape(image.get_height(), image.get_width())
         return self._call(shown)
 
+    def look(self) -> Look | None:
+        """How Micro-Manager's Snap/Live window shows its images (its autostretch, or the range set by hand, and its
+        gamma); None without that window, or when its settings cannot be read. Nothing changed."""
+        def read(core, live):
+            try:
+                display = live.get_display()
+                if display is None:
+                    return None
+                settings = display.get_display_settings()
+                grey = settings.get_channel_settings(0).get_component_settings(0)
+                return Look(bool(settings.is_autostretch_enabled()), float(settings.get_autoscale_ignored_percentile()),
+                            float(grey.get_scaling_minimum()), float(grey.get_scaling_maximum()),
+                            float(grey.get_scaling_gamma()))
+            except Exception:  # noqa: BLE001  (its window closing, another version of Micro-Manager: Oriole's look)
+                return None
+        return self._call(read)
+
     def live_on(self) -> bool:
         return bool(self._call(lambda core, live: live.is_live_mode_on()))
 
@@ -128,9 +160,16 @@ class Feed(QtCore.QObject):
     Live switches Micro-Manager's own live mode on (when it is not already), then reads its frames: stopping it in
     Micro-Manager stops it here too, and stopping it here stops Micro-Manager's only if Oriole had switched it on.
     A frame that fails is skipped, MAX_FAILURES in a row end the live; a frame unchanged for FROZEN_S is said.
+
+    Each live frame comes with a time (time.time()) its exposure began after, for the automatic calibration to use
+    only frames exposed once a spot was on the SLM: a frame new at a read was not there at the read before, so it was
+    exposed after that one began minus an exposure and READOUT_S. The first frame of a live, a Snap and an Update come
+    with 0.0 (not known). How Micro-Manager's window shows them (Look) is read with the camera settings: at each Snap
+    or Update, as Live starts, then every SETTINGS_EVERY_S.
     """
 
-    frame = QtCore.pyqtSignal(object, str)          # image, how it came: "snap", "shown" or "live"
+    frame = QtCore.pyqtSignal(object, str, float)   # image, how it came ("snap", "shown" or "live"), exposed after
+    look = QtCore.pyqtSignal(object)                # Look: how Micro-Manager's window shows them, when it changes
     note = QtCore.pyqtSignal(str, str)              # text, log level: settings, skipped frame, frozen camera
     ended = QtCore.pyqtSignal(str, str)             # text, log level: a snap or live failed, or live was stopped
 
@@ -142,6 +181,7 @@ class Feed(QtCore.QObject):
         self._lock = threading.Lock()
         self._pending: str | None = None            # "snap" or "shown", done once the thread is free
         self._settings: tuple[str, float] | None = None
+        self._look: Look | None = None
 
     @property
     def busy(self) -> bool:
@@ -187,7 +227,12 @@ class Feed(QtCore.QObject):
             return job
 
     def _report_settings(self) -> float:
-        """Binning and exposure said when they change; the exposure (s)."""
+        """Binning and exposure said when they change, and how Micro-Manager's window shows its images (look) when
+        that changes (before the frames it applies to); the exposure (s)."""
+        look = self.source.look()
+        if look is not None and look != self._look:
+            self._look = look
+            self.look.emit(look)
         binning, exposure = self.source.settings()
         if (binning, exposure) != self._settings:
             self._settings = (binning, exposure)
@@ -203,7 +248,7 @@ class Feed(QtCore.QObject):
                 exposure_s = self._report_settings()
                 if job != "live":
                     image = self.source.snap() if job == "snap" else self.source.shown()
-                    self.frame.emit(image, job)
+                    self.frame.emit(image, job, 0.0)
                 elif reason := self._run_live(exposure_s):
                     self.live = False
                     self.ended.emit(*reason)
@@ -213,19 +258,23 @@ class Feed(QtCore.QObject):
             self.ended.emit(str(e), "error")
 
     def _run_live(self, exposure_s: float) -> tuple[str, str] | None:
-        """Frames of Micro-Manager's live while ``live``; why it must end, if it must."""
+        """Frames of Micro-Manager's live while ``live``, each with the time it was exposed after; why it must end,
+        if it must."""
         mine = not self.source.live_on()            # Micro-Manager's live switched on by Oriole: off again after
         if mine:
             self.source.set_live(True)
         failures, last, t_start = 0, None, time.monotonic()
-        same_since, said = t_start, False
+        same_since, said, settings_at = t_start, False, t_start
+        read_at: float | None = None                # time.time() the last read that worked began
         try:
             while self.live:
-                t0 = time.monotonic()
+                t0, now = time.monotonic(), time.time()
                 try:
                     if not self.source.live_on():
                         mine = False
                         return "Micro-Manager's live was stopped: Oriole's Live too", "warn"
+                    if t0 - settings_at >= SETTINGS_EVERY_S:
+                        exposure_s, settings_at = self._report_settings(), t0
                     image = self.source.last_frame()
                     failures = 0
                 except CameraError as e:
@@ -233,7 +282,8 @@ class Feed(QtCore.QObject):
                     if failures >= MAX_FAILURES:
                         return f"{e} ({failures} frames in a row): Live off", "error"
                     self.note.emit(f"{e}: frame skipped", "warn")
-                    image = None
+                    time.sleep(max(0.0, LIVE_PERIOD_S - (time.monotonic() - t0)))
+                    continue                        # nothing known of this read: the one before still dates frames
                 if image is None:
                     if last is None and t0 - t_start > FIRST_FRAME_S:
                         return f"no frame from Micro-Manager's live within {FIRST_FRAME_S:.0f} s: Live off", "error"
@@ -245,7 +295,9 @@ class Feed(QtCore.QObject):
                                        f"camera stuck? (see Micro-Manager; restarting it frees the camera)", "warn")
                 else:
                     last, same_since, said = image, t0, False
-                    self.frame.emit(image, "live")
+                    after = 0.0 if read_at is None else read_at - exposure_s - READOUT_S
+                    self.frame.emit(image, "live", after)
+                read_at = now
                 time.sleep(max(0.0, LIVE_PERIOD_S - (time.monotonic() - t0)))
             return None
         finally:

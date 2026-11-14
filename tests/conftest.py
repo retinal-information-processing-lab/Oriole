@@ -52,6 +52,29 @@ def config():
     return Config(dmd_height=672, dmd_width=672, pixel_size_um=2.5)
 
 
+def spot_frame(spots_px, radii_px, rng, shape=(512, 672), peak=60.0, noise=4.0, zero_order=None) -> np.ndarray:
+    """An epi frame as the rig's camera gives it under holo spots: a background of 200 with a brighter band on the
+    left and noise, each spot a disc (an ellipse of ``radii_px``, at click coordinates) of speckle, and a fixed zero
+    order (x, y) if asked, brighter than the spots."""
+    h, w = shape
+    img = 200.0 + 6.0 * (np.arange(w) < 60)[None, :] + rng.normal(0.0, noise, shape)
+    rx, ry = radii_px
+    sub = (np.arange(4) + 0.5) / 4
+    for x, y in spots_px:
+        x0, x1 = max(int(x - rx) - 1, 0), min(int(x + rx) + 2, w)
+        y0, y1 = max(int(y - ry) - 1, 0), min(int(y + ry) + 2, h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        xs, ys = (np.arange(x0, x1)[:, None] + sub).ravel(), (np.arange(y0, y1)[:, None] + sub).ravel()
+        inside = ((xs[None, :] - x) / rx) ** 2 + ((ys[:, None] - y) / ry) ** 2 <= 1
+        cover = inside.reshape(y1 - y0, 4, x1 - x0, 4).mean(axis=(1, 3))
+        img[y0:y1, x0:x1] += peak * cover * rng.exponential(1.0, cover.shape)
+    if zero_order is not None:
+        yy, xx = np.mgrid[:h, :w]
+        img += 4 * peak * np.exp(-((xx + 0.5 - zero_order[0]) ** 2 + (yy + 0.5 - zero_order[1]) ** 2) / 18.0)
+    return img
+
+
 class FakeLink:
     """Wavefront IV's TCP server as Oriole sees it (wavefront.tcp.TcpLink): the scripts sent, in order (unwrapped),
     and their ids. A ping or a Load answers at once while ``runs`` (Tcp server ticked); a mask's script answers once the

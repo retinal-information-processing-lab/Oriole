@@ -13,6 +13,8 @@ rig and filled in here, as Wavefront IV is in wf4 (the driver and the window nee
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..base import Wavefront
 from . import link
 
@@ -27,7 +29,7 @@ class WavefrontV(Wavefront):
     def new_link(self) -> link.Wavefront5Link:
         return link.Wavefront5Link()
 
-    def mask_script(self, name: str, x_um: float, y_um: float, diameter_um: float) -> str:
+    def mask_script(self, name: str, x_um: float, y_um: float, diameter_um: float, out_dir: Path) -> str:
         """A draft, never run: Plerion's demo commands (spots cleared, one drawn at z = 0, its phase computed
         synchronously, saved under ``name``)."""
         return "\n".join(["blobEditorSrv.deleteBlob(-1)",
