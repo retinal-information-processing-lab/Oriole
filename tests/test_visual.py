@@ -7,7 +7,7 @@ import pytest
 
 from oriole.binfile import BinFile, read_header, read_raw_frame_bytes
 from oriole.calibration import Calibration
-from oriole.visual import bin_name, dmd_px, merge_bin, spot_masks, write_spot_bin
+from oriole.visual import bin_name, dmd_px, l_mask, merge_bin, spot_masks, write_l_bin, write_spot_bin
 from tests.conftest import EXISTING_BIN
 
 
@@ -69,3 +69,28 @@ def test_merge_bin(config, tmp_path):
     with pytest.raises(ValueError, match="does not match"):
         merge_bin(linked, tiny, tmp_path / "never.bin")
     assert not (tmp_path / "never.bin").exists()
+
+
+def test_l_bin_tells_every_rotation_and_mirror_apart(config, tmp_path):
+    m = l_mask(config.dmd_shape)
+    rows, cols = np.nonzero(m)
+    assert rows.max() - rows.min() > cols.max() - cols.min()           # the stem longer than the foot
+    assert m[rows.max(), cols.max()] and m[rows.min(), cols.min()]     # foot at the bottom right, stem at the top left
+    shapes = {np.rot90(f, k).tobytes() for f in (m, np.fliplr(m)) for k in range(4)}
+    assert len(shapes) == 8
+    out = write_l_bin(tmp_path / "L.bin", config)
+    with BinFile(str(out), rig_id=3) as bf:
+        assert bf.nb_frames == 2
+        assert np.array_equal(bf.read_frame_uint8(0), m.astype(np.uint8) * 255)
+        assert np.array_equal(bf.read_frame_uint8(1), (~m).astype(np.uint8) * 255)
+
+
+def test_l_bin_in_tests_data_is_up_to_date(tmp_path):
+    from pathlib import Path
+    from PIL import Image
+    from oriole.config import Config
+    data = Path(__file__).parent / "data"
+    out = write_l_bin(tmp_path / "L.bin", Config())      # 672 x 672, the default DMD frame
+    assert out.read_bytes() == (data / "L_orientation.bin").read_bytes()
+    preview = np.asarray(Image.open(data / "L_orientation.bin.png"))
+    assert np.array_equal(preview, l_mask(Config().dmd_shape).astype(np.uint8) * 255)

@@ -90,6 +90,35 @@ def write_spot_bin(directory, spots_px, image_shape, diameter_um: float, cal: Ca
     return out
 
 
+def l_mask(shape, stem: float = 0.6, foot: float = 0.35, thickness: float = 0.08) -> np.ndarray:
+    """An upright L centred in a (rows, cols) frame, bool. Row 0 is the top, column 0 the left, as in the
+    spot frames. ``stem`` (height) and ``foot`` (width) are fractions of the frame, kept unequal so that each
+    of the 8 rotations / mirrors of the L looks different; ``thickness`` is a fraction of the smaller side."""
+    h, w = shape
+    sh, fw = round(stem * h), round(foot * w)
+    t = max(1, round(thickness * min(h, w)))
+    top, left = (h - sh) // 2, (w - fw) // 2
+    m = np.zeros((h, w), dtype=bool)
+    m[top:top + sh, left:left + t] = True              # the stem, on the left
+    m[top + sh - t:top + sh, left:left + fw] = True    # the foot, at the bottom, pointing right
+    return m
+
+
+def write_l_bin(out_bin, config: Config) -> Path:
+    """Orientation test bin: frame 0 the L (lit), frame 1 its negative, written as the spot bins are."""
+    out_bin = Path(out_bin)
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    h, w = config.dmd_shape
+    m = l_mask((h, w))
+
+    def write(bf):
+        bf.append(m.astype(float))
+        bf.append(1.0 - m)
+
+    _write_bin(out_bin, w, h, 2, write)
+    return out_bin
+
+
 def _copy_frames(path, header: dict, bf: BinFile):
     frame_bytes = header["xsize"] * header["ysize"]
     with open(path, "rb") as src:
