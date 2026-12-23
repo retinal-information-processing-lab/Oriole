@@ -14,10 +14,11 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import tifffile
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from . import autocal, camera, holo, journal, visual, wavefront
-from .calibration import EPI_SIZE
+from .calibration import EPI_SIZE, VISUAL_DEFAULT, Calibration
 from .config import DEFAULT_CONFIG_PATH, Config
 from .driver import Driver
 from .help import main_html
@@ -40,6 +41,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config_path = config_path
         self.image: np.ndarray | None = None
         self.image_source = ""
+        self.binning: int | None = None                 # the camera binning of the image (visual.binning_of)
         self.mm_look: camera.Look | None = None         # how Micro-Manager's window shows its images (camera.Feed)
         self.frames_wanted = True                       # False after Reset, until Snap, Update or Live
         self.spots: list[tuple[float, float]] = []      # camera px
@@ -55,6 +57,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wf = self.wavefronts[wavefront.version(config.wavefront).KEY]     # the last one used (if ready)
         config.wavefront = self.wf.KEY
         self.driver = Driver(self.wf, self, [w for w in self.wavefronts.values() if w is not self.wf])
+        self._keep_other_objectives()                   # before a calibration with this one changes its values
         self.feed = camera.Feed(parent=self)
         self.feed.frame.connect(self._on_frame)
         self.feed.look.connect(self._on_look)
@@ -182,18 +185,38 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_rows = spin_box(self.config.dmd_height, 8, 4096, " px", slot=self._on_dmd)
         self.spin_cols = spin_box(self.config.dmd_width, 8, 4096, " px", slot=self._on_dmd)
         self.spin_dmd_px = spin_box(self.config.pixel_size_um, 0.01, 100, " µm", 3, slot=self._on_dmd)
+        self.spin_dmd_px.setToolTip("Size of one DMD pixel on the sample (Calibrate from dots sets it)")
+        self.combo_objective = QtWidgets.QComboBox()
+        for mag in sorted(set(visual.OBJECTIVES) | {int(self.config.objective)}):
+            self.combo_objective.addItem(f"{mag}x", mag)
+        self.combo_objective.setCurrentIndex(self.combo_objective.findData(int(self.config.objective)))
+        self.combo_objective.setToolTip("The objective in use: the visual µm (Spot Ø, the calibration, the DMD pixel "
+                                        "size, under the mouse) are its. Changing it scales them, the DMD dots staying "
+                                        "where they are on the image. The holo side stays for the 40x")
+        self.combo_objective.currentIndexChanged.connect(self._on_objective)
+        form.addRow("objective", self.combo_objective)
         form.addRow("rows", self.spin_rows)
         form.addRow("columns", self.spin_cols)
-        form.addRow("pixel size", self.spin_dmd_px)
+        self.lbl_binning = QtWidgets.QLabel("no image")
+        self.lbl_binning.setToolTip("The camera binning of the image shown, set in Micro-Manager (not here): said by "
+                                    "Micro-Manager, or by a file's size (1344 x 1024 px = 1x1, 672 x 512 = 2x2). The "
+                                    "visual calibration is kept for 2x2 images and follows it")
+        form.addRow("camera binning", self.lbl_binning)
         col.addWidget(dmd)
         self.visual_box = CalibrationBox(self.config.visual)
         self.visual_box.changed.connect(self._on_calibration)
+        self.visual_box.layout().addRow("pixel size", self.spin_dmd_px)     # with what Calibrate from dots sets
         col.addWidget(self.visual_box)
         col.addStretch(1)
         self.btn_extract = action_button("EXTRACT BIN", self.extract)
         self.btn_merge = button("Merge into bin…", self.merge)
+        self.btn_cal_dots = button("Calibrate from dots", self.calibrate_visual,
+                                   "With the spot bin extracted last on the DMD and snapped: finds its dots on the "
+                                   "image (the brightest), compares them with where they were asked, and sets the DMD "
+                                   "pixel size and the visual calibration")
         col.addWidget(self.btn_extract)
         col.addWidget(self.btn_merge)
+        col.addWidget(self.btn_cal_dots)
         return col
 
     def _build_image(self) -> QtWidgets.QVBoxLayout:
@@ -461,17 +484,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log(f"cannot load {path}: {e}", "error")
             return
         self.config.last_dir = str(Path(path).parent)
+        self.btn_live.setChecked(False)                 # its next frame would cover the file at once
+        self.frames_wanted = False                      # nor a frame still on its way: Snap, Update or Live again
         self.set_image(image, path)
 
-    def set_image(self, image: np.ndarray, source: str = "", announce: bool = True, look: camera.Look | None = None):
-        """Show a camera image (a file, or from Micro-Manager, shown as its window shows it: ``look``). ``announce``:
-        log it and check its size (live frames do so only when their size changes)."""
+    def set_image(self, image: np.ndarray, source: str = "", announce: bool = True, look: camera.Look | None = None,
+                  binning: str | None = None):
+        """Show a camera image (a file, or from Micro-Manager, shown as its window shows it: ``look``; ``binning``:
+        its camera binning as Micro-Manager says it). ``announce``: log it and check its size (live frames do so only
+        when their size changes)."""
         image = np.asarray(image, dtype=np.float32)
         resized = self.image is None or image.shape != self.image.shape
         self.image, self.image_source = image, source
+        self._set_binning(image.shape, binning)
         self.view.set_image(image, fit=resized, look=look)
         if resized:
             self.redraw_field()
+            self.redraw_spots()
         if not (announce or resized):
             return
         h, w = image.shape
@@ -480,15 +509,37 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_image_warning.hide()
             return
         ew, eh = EPI_SIZE
+        b = visual.binning_of(image.shape)              # the whole camera, binned otherwise
+        if b is not None:
+            self.lbl_image_warning.setText(f"BINNING {b}x{b}\nholo needs 2x2")
+            self.lbl_image_warning.show()
+            self.log(f"camera binning {b}x{b} ({w} x {h} px): the visual side follows it (DMD spots, Calibrate from "
+                     f"dots), but the holo calibration is made for {ew} x {eh} images (2x2), so holo spots and "
+                     f"everything generated from this image would be wrong. Bin it 2x2 in Micro-Manager for holo.",
+                     "warn")
+            return
         self.lbl_image_warning.setText(f"WRONG IMAGE SIZE\n{w} × {h} px")
         self.lbl_image_warning.show()
-        if (w, h) == (2 * ew, 2 * eh):
-            why = "This is the unbinned camera size: the epi image was not binned 2x2"
+        self.log(f"WRONG IMAGE SIZE: {w} x {h} px instead of {ew} x {eh}. It is not the whole camera ({2 * ew} x "
+                 f"{2 * eh} px unbinned, {ew} x {eh} binned 2x2): a region of interest, or a turned image? Take the "
+                 f"whole camera binned 2x2 and load it again: both calibrations are made for whole camera images, so "
+                 f"spot positions, sizes and everything extracted or generated from this image would be wrong.",
+                 "error")
+
+    def _set_binning(self, shape, reported: str | None):
+        """The camera binning of the image: from its size, else as Micro-Manager says it (``reported``); shown in the
+        visual Settings, not set there."""
+        self.binning = visual.binning_of(shape, reported)
+        said = visual.binning_of((0, 0), reported)     # Micro-Manager's alone (no whole camera image is 0 x 0)
+        if self.binning is None:
+            self.lbl_binning.setText("unknown: taken as 2x2")
         else:
-            why = f"The epi image was probably not binned 2x2 (unbinned it would be {2 * ew} x {2 * eh})"
-        self.log(f"WRONG IMAGE SIZE: {w} x {h} px instead of {ew} x {eh}. {why}. Bin it 2x2 and load it "
-                 f"again: both calibrations are made for {ew} x {eh} epi images, so spot positions, sizes "
-                 f"and everything extracted or generated from this image would be wrong.", "error")
+            how = "Micro-Manager" if said == self.binning else "image size"
+            self.lbl_binning.setText(f"{self.binning}x{self.binning} ({how})")
+
+    def visual_cal(self):
+        """The visual calibration for the image shown: the one kept (for 2x2 images) scaled to its camera binning."""
+        return visual.at_binning(self.config.visual, self.binning or visual.REFERENCE_BINNING)
 
     def snap(self):
         self._still_image(self.feed.snap)
@@ -515,7 +566,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.frames_wanted:                      # still on its way when Reset was pressed
             return
         source = {"snap": "Micro-Manager snap", "shown": "Micro-Manager's image"}.get(kind, "Micro-Manager live")
-        self.set_image(image, source, announce=source != self.image_source or kind != "live", look=self.mm_look)
+        self.set_image(image, source, announce=source != self.image_source or kind != "live", look=self.mm_look,
+                       binning=self.feed.binning)
         if kind == "live":
             self.driver.frame(image, exposed_after)     # counted by a calibration running
 
@@ -533,7 +585,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """Back to how Oriole opens: no image (the camera target), no spot, no Undo, no SLM ring, Live off."""
         self.btn_live.setChecked(False)
         self.frames_wanted = False
-        self.image, self.image_source = None, ""
+        self.image, self.image_source, self.binning = None, "", None
+        self.lbl_binning.setText("no image")
         self.spots, self.undo_stack, self.dragging, self.slm_spot = [], [], None, None
         self.view.show_placeholder()
         self.view.unsetCursor()
@@ -608,7 +661,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._edit_spots([])
 
     def diameter_px(self, diameter_um: float | None = None) -> float:
-        px_um = (self.config.visual.px_um + self.config.holo.px_um) / 2
+        k = visual.REFERENCE_OBJECTIVE / self.config.objective     # µm of this objective per 40x µm (holo's)
+        px_um = (self.config.visual.px_um / k + self.config.holo.px_um) / 2 * k     # for 2x2 images
+        px_um *= (self.binning or visual.REFERENCE_BINNING) / visual.REFERENCE_BINNING
         return (self.spin_diam.value() if diameter_um is None else diameter_um) / max(px_um, 1e-6)
 
     def redraw_spots(self):
@@ -633,7 +688,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         over_spot = self.dragging is not None or self._spot_at(x, y) is not None
         self.view.setCursor(QtCore.Qt.CursorShape.OpenHandCursor if over_spot else QtCore.Qt.CursorShape.CrossCursor)
-        vx, vy = self.config.visual.to_um([(x, y)], self.image.shape)[0]
+        vx, vy = self.visual_cal().to_um([(x, y)], self.image.shape)[0]
         hx, hy = self.config.holo.to_um([(x, y)], self.image.shape)[0]
         self.lbl_mouse.setText(f"x {x:.0f}  y {y:.0f} px    |    visual {vx:.1f}, {vy:.1f} µm    |    "
                                f"holo {hx:.1f}, {hy:.1f} µm")
@@ -652,22 +707,76 @@ class MainWindow(QtWidgets.QMainWindow):
                                                                self.config.last_dir or str(Path.home()))
         if not directory:
             return
-        cal = self.config.visual
+        cal = self.visual_cal()
         try:
             path = visual.write_spot_bin(directory, self.spots, self.image.shape, self.spin_diam.value(),
-                                         cal, self.config)
+                                         cal, self.config, binning=self.binning)
         except Exception as e:  # noqa: BLE001
             self.log(f"extract failed: {e}", "error")
             return
         self.config.last_dir = directory
         self.last_spot_bin = path
         self.save_config()
-        self.log(f"wrote {path} ({len(self.spots)} spots: frame 2i = spot i, 2i+1 = its negative)")
+        dot_px = self.spin_diam.value() / self.config.pixel_size_um
+        self.log(f"wrote {path} (1 frame: the {plural(len(self.spots), 'spot')} bright, {dot_px:.0f} DMD px wide "
+                 f"({self.spin_diam.value():g} µm), the rest dark)")
+        if dot_px < visual.MIN_DOT_PX:
+            self.log(f"dots of {dot_px:.0f} DMD px are hard to see on the camera: Spot Ø "
+                     f"{visual.MIN_DOT_PX * self.config.pixel_size_um:g} µm or more to calibrate", "warn")
         h, w = self.config.dmd_shape
         centres = visual.dmd_px(cal.to_um(self.spots, self.image.shape), self.config)
         outside = [k + 1 for k, (cx, cy) in enumerate(centres) if not (0 <= cx < w and 0 <= cy < h)]
         if outside:
             self.log(f"spots outside the DMD frame: {', '.join(map(str, outside))}", "warn")
+
+    def calibrate_visual(self):
+        """The DMD pixel size and visual calibration from the image of a spot bin on the DMD: its dots found on the
+        image (the brightest), compared with where they were asked."""
+        if self.image is None:
+            self.log("snap the image of the spot bin on the DMD first", "warn")
+            return
+        spot_bin = self.last_spot_bin
+        if spot_bin is None or not spot_bin.exists():
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Spot bin on the DMD",
+                                                            self.config.last_dir or str(Path.home()),
+                                                            "Bin files (*.bin)")
+            if not path:
+                return
+            spot_bin = Path(path)
+        kept: Path | None = Path(self.config_path).parent / "visual_calibration_last.tif"   # to look at it after
+        try:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            tifffile.imwrite(kept, self.image.astype(np.float32))
+        except OSError:
+            kept = None
+        b = self.binning or visual.REFERENCE_BINNING
+        try:
+            dots, asked = visual.bin_dots(spot_bin, self.config, b)
+            fit = visual.calibrate_from_dots(self.image, dots, self.config, cal=self.visual_cal())
+        except ValueError as e:
+            self.log(f"visual calibration not done: {e}" + (f" (the image is kept in {kept})" if kept else ""),
+                     "error")
+            return
+        new = visual.at_binning(fit.cal, b, back=True)         # kept for 2x2 images, as the box shows it
+        was, was_px = self.config.visual, self.config.pixel_size_um
+        pairs = "; ".join(f"dot {d + 1} asked at ({asked[d][0]:.0f}, {asked[d][1]:.0f}), seen at ({x:.0f}, {y:.0f}) "
+                          f"px, {m:.1f} DMD px off after" for (x, y), d, m in zip(fit.seen_px, fit.dots, fit.miss_px))
+        problems = fit.problems()
+        warn = "".join(f"\n\n{p[0].upper()}{p[1:]}." for p in problems)
+        found = f"pixel size {fit.pixel_size_um:.3f} µm ({self.config.objective}x), {autocal.describe(new)}"
+        now = f"pixel size {was_px:.3f} µm ({self.config.objective}x), {autocal.describe(was)}"
+        lines = pairs.replace("; ", "\n")
+        if b != visual.REFERENCE_BINNING:
+            lines = f"Image binned {b}x{b}: the stretches are kept for 2x2 images, as the box shows them.\n\n{lines}"
+        if self._choose("Visual calibration from the dots", f"Found: {found}\nNow: {now}\n\n{lines}{warn}",
+                        {"apply": "Apply it", "keep": "Keep the old one"}) != "apply":
+            self.log("visual calibration kept as it was", "warn")
+            return
+        self.spin_dmd_px.setValue(fit.pixel_size_um)
+        self.visual_box.set_calibration(new)
+        self.log(f"visual calibration set from {spot_bin.name}: {found} (was {now}); {pairs}. Bins extracted before "
+                 f"put their spots where the old one said: extract them again" + "".join(f"; {p}" for p in problems),
+                 "warn" if problems else "info")
 
     def merge(self):
         start = self.config.linked_bin or self.config.last_dir or str(Path.home())
@@ -694,9 +803,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.config.linked_bin = str(linked)
         self.save_config()
-        first = f"; spot 1 at frames {m['spots'][0]['pos_idx']}/{m['spots'][0]['neg_idx']}" if m["spots"] else ""
-        self.log(f"wrote {out}: {m['n_linked_frames']} linked + "
-                 f"{m['n_total_frames'] - m['n_linked_frames']} spot frames{first} (indices in .indices.json)")
+        frames = m["spot_bin_frames"]
+        where = f"frame {frames[0]}" if len(frames) == 1 else f"frames {frames[0]}-{frames[-1]}"
+        self.log(f"wrote {out}: {m['n_linked_frames']} linked + {plural(len(frames), 'spot frame')}, "
+                 f"the spots at {where} (in .indices.json)")
 
 
     # ------------------------------------------------------------------ holo: Wavefront (the driver's View)
@@ -1047,6 +1157,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config.dmd_height, self.config.dmd_width = self.spin_rows.value(), self.spin_cols.value()
         self.config.pixel_size_um = self.spin_dmd_px.value()
         self.save_config()
+
+    def _keep_other_objectives(self):
+        """Every other objective's visual calibration and DMD pixel size kept as they are now; one never used: the
+        ones in use, in its µm. Calibrating with one objective then leaves the others' alone."""
+        kept = self.config.other_objectives
+        for o in visual.OBJECTIVES:
+            if o != int(self.config.objective) and not isinstance(kept.get(str(o)), dict):
+                cal, pixel = visual.for_objective(self.config.visual, self.config.pixel_size_um,
+                                                  int(self.config.objective), o)
+                kept[str(o)] = {"visual_cal": cal.to_dict(), "pixel_size_um": round(pixel, 3)}
+
+    def _on_objective(self, *_):
+        """Another objective: its own visual calibration and DMD pixel size (as left), its DMD axes (visual.DMD_AXES);
+        Spot Ø kept, so the dots of the next bins are that size with this objective."""
+        old, new = int(self.config.objective), int(self.combo_objective.currentData())
+        if new == old:
+            return
+        self._keep_other_objectives()
+        kept = self.config.other_objectives
+        mine = kept.pop(str(new), None)
+        kept[str(old)] = {"visual_cal": self.config.visual.to_dict(), "pixel_size_um": self.config.pixel_size_um}
+        try:
+            cal, pixel = Calibration.from_dict(mine["visual_cal"], VISUAL_DEFAULT), float(mine["pixel_size_um"])
+        except (AttributeError, KeyError, TypeError, ValueError):     # a settings file typed by hand
+            cal, pixel = visual.for_objective(self.config.visual, self.config.pixel_size_um, old, new)
+        self.config.objective = new
+        self.spin_dmd_px.setValue(pixel)
+        self.visual_box.set_calibration(cal)            # saves the settings
+        holo_too = new == visual.REFERENCE_OBJECTIVE
+        self.log(f"objective {new}x (was {old}x): its own visual calibration and DMD pixel size ({pixel:.3f} µm), the "
+                 f"{old}x's kept; the DMD axes as the {new}x lays them. Spot Ø {self.spin_diam.value():g} µm is now "
+                 f"{self.spin_diam.value() / pixel:.0f} DMD px" +
+                 ("" if holo_too else f". The holo side stays for the {visual.REFERENCE_OBJECTIVE}x"),
+                 "info" if holo_too else "warn")
 
     def _on_diameter(self, value: float):
         self.config.spot_diameter_um = value

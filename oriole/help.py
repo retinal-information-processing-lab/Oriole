@@ -11,12 +11,12 @@ def main_html(wf: wavefront.Wavefront) -> str:
     versions = " | ".join(v.NAME + ("" if v.READY else " (not ready yet)") for v in wavefront.VERSIONS.values())
     return f"""
 <h3>Spots</h3>
-<p><b>Load image…</b> an epi image binned 2×2, {EPI_SIZE[0]} × {EPI_SIZE[1]} px (any other size: big red
-warning), or take it from Micro-Manager, which keeps the camera: <b>Snap</b> is Micro-Manager's own Snap (or its
+<p><b>Load image…</b> an epi image binned 2×2, {EPI_SIZE[0]} × {EPI_SIZE[1]} px (the whole camera binned otherwise:
+the visual side follows, the holo one does not, said in red; any other size: big red warning), or take it from Micro-Manager, which keeps the camera: <b>Snap</b> is Micro-Manager's own Snap (or its
 current live frame while its live runs), <b>Live</b> switches Micro-Manager's own live on and shows its frames
 (stopping it in Micro-Manager stops it here too), <b>Update</b> takes the image Micro-Manager's window shows (your last
 Snap there, or its live frame) without taking one. Snap and Update are always clickable: during Live they switch it
-off first and give a still image. Images from Micro-Manager are shown as its Snap/Live window shows them: its
+off first and give a still image. An image loaded during Live switches it off too, so that no live frame covers it. Images from Micro-Manager are shown as its Snap/Live window shows them: its
 autostretch (from the darkest to the brightest pixel, but the part it leaves out) or the range set there, and its gamma,
 read with the camera settings (every {camera.SETTINGS_EVERY_S:.0f} s during Live); an image loaded from a file goes from
 its darkest to its brightest pixel. Only the display: spots and calibration use the camera's own values. Oriole never
@@ -44,10 +44,33 @@ how far off it was and is. The masks made before put their spots where the old c
 <b>■ STOP CALIBRATION</b>, Live switched off, Snap, Update or Reset stop it, the calibration unchanged. The shutter
 and Live are put back as they were.</p>
 <h3>Visual · DMD</h3>
-<p><b>EXTRACT BIN</b> writes <code>YYYY_MM_DD_&lt;N&gt;Frames.bin</code>: for spot i (from 1), frame 2(i−1) is the
-spot and 2(i−1)+1 its negative; a <code>.json</code> lists the frames.<br>
+<p><b>EXTRACT BIN</b> writes <code>YYYY_MM_DD_&lt;N&gt;Frames.bin</code> (N spots): one frame, every spot a bright
+disc of <b>Spot Ø</b> (above the image; the log gives it in DMD px) and the rest dark; a <code>.json</code> lists the spots.
+Stored bytes: 255 lit, 0 dark (the DMD set-up changed on 2026-12-07; the lab's older bins are the opposite).
+<b>objective</b> (Settings): the one in use. The visual µm are its (Spot Ø, the calibration's X, Y and stretches,
+the DMD pixel size, under the mouse). Each objective keeps its own calibration and DMD pixel size (one never used
+starts from the other's, in its µm: ×4 from 40x to 10x), so calibrate with each once. Spot Ø is real µm: at 10x,
+200 µm gives the dots of 50 µm at 40x. Settings from before it are the 40x's (the camera's 0.67 µm per px); the holo
+side stays for the 40x.
+<b>camera binning</b> (Settings) is the image's, as Micro-Manager says it or from a file's size (1344 × 1024 px =
+1x1); it is set in Micro-Manager, not here. The visual calibration is kept for 2x2 images and follows it: a spot
+clicked at a place on the sample goes to the same DMD place at 1x1 or 2x2.
+The DMD's x and y are swapped on the sample and one is reversed, by objective: at 10x a spot x µm right and y µm down
+of the DMD centre is y / pixel size columns right and x / pixel size rows up from the frame's centre; the 40x turns
+that 180° (as many columns left and rows down), as seen on the rig.<br>
 <b>Merge into bin…</b> appends it to a linked bin (inputs untouched; <code>.indices.json</code> gives the
-new frame numbers).</p>
+new frame number).<br>
+<b>Calibrate from dots</b> sets the DMD pixel size and the visual calibration from what the camera sees. Click
+4 or more spots spread over the image (not a square or a grid), Spot Ø big enough to see (50 µm = 20 DMD px),
+EXTRACT BIN and play the bin on the DMD (a vec holding frame 0 with an LED mix that lights it). Snap, then press it:
+Oriole finds the bin's dots on the image: of the places standing out of the camera noise (6 x at least, the uneven
+background, a bright dot's halo and broad glows such as cells taken away first), those laid out as the bin's dots (one
+may be missing when the bin has 4 or more: said, and then only trusted near the calibration set). It pairs them with the spots asked (every pairing tried; of those fitting as well, the one nearest the
+orientation Oriole expects), and fits the pixel size, place and rotation taking each dot to where it was seen (the
+stretches keep the camera's µm per px). Found and current values, and each dot asked and seen, are shown before
+applying. Oriole warns when the dots are bunched up on the image (do it again: the second time they spread), too
+regular, mirrored or turned from what it expects. Snapped binned 1x1, it works the same (the calibration is kept
+for 2x2 images). The pixel size found is in the µm of the objective set.</p>
 <h3>Holo · SLM</h3>
 <p><b>Oriole TCP</b> (this version): the switch at the top of the holo Settings ({versions}) chooses the Wavefront
 Oriole drives over TCP. They share the SLM: one at a time. Switching asks first, then Oriole closes the one running

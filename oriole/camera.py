@@ -187,6 +187,11 @@ class Feed(QtCore.QObject):
     def busy(self) -> bool:
         return self._thread is not None
 
+    @property
+    def binning(self) -> str | None:
+        """The camera binning Micro-Manager had at the last image ("1x1", "2x2"...); None before any."""
+        return self._settings[0] if self._settings else None
+
     def snap(self):
         self._ask("snap")
 

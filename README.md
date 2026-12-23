@@ -31,18 +31,22 @@ logged in red, its details in `~/.oriole/oriole.log`, and Oriole goes on.
 ```
  VISUAL · DMD          image                                  HOLO · SLM
  Settings              Load image… Snap Live Update   Spot Ø   Settings
-  DMD rows / columns    Undo Clear Reset                        Wavefront IV | Wavefront V
-  pixel size            left click: add a spot                  Wavefront folder, state, Start
+  objective 10x | 40x   Undo Clear Reset                        Wavefront IV | Wavefront V
+  DMD rows / columns
+  camera binning (read)
+                        left click: add a spot                  Wavefront folder, state, Start
                                                                 phase masks of this session … 📂 🧹
                                                                 shutter device + output
  Calibration            right click on a spot: remove it      Calibration
   X  Y  rotation        (spots are numbered 1..N)              X  Y  rotation
   stretch X / Y                                                stretch X / Y
+  pixel size
                                                               Calibrate with the camera
                                                               Manual
                                                                mask [n] Load   shutter Open / Close
  EXTRACT BIN                                                  GENERATE PHASE MASKS
  Merge into bin…
+ Calibrate from dots
  log ──────────────────────────────────────────────────────────────────────────────
 ```
 
@@ -52,12 +56,16 @@ dated, in `~/.oriole/oriole-tcp-journal.log`. **?** at the top opens the help.
 ### Image and spots
 
 **Load image…** takes an epi image binned 2×2, **672 × 512 px**, the size both calibrations are
-made for (any other size: a red "WRONG IMAGE SIZE" banner). The image can also come from
+made for. The whole camera binned otherwise (1344 × 1024 px is 1x1) works on the visual side, which
+follows the binning, but not on the holo one: a red "BINNING 1x1, holo needs 2x2" banner. Any other
+size: a red "WRONG IMAGE SIZE" banner. The image can also come from
 Micro-Manager, which keeps the camera (its pycro-manager server on port 4827, ticked once in
 *Tools → Options*):
 * **Snap**: Micro-Manager's own Snap, or its current frame while its live runs;
 * **Live**: Micro-Manager's live, shown here; stopping it in either stops both;
 * **Update**: the image Micro-Manager's window shows, nothing taken.
+
+An image loaded with **Load image…** during Live switches Live off, so that no live frame covers it.
 
 Oriole never changes the camera settings; it logs them when they differ from the epi ones (2×2,
 1000 ms). Images from Micro-Manager are shown with its contrast (its autostretch or range, and its
@@ -80,9 +88,38 @@ divided by the DMD pixel size. The line under the image shows where the mouse fa
 
 ### Visual · DMD
 
-**EXTRACT BIN** writes `YYYY_MM_DD_<N>Frames.bin` for MEA3: for spot i (from 1), frame `2(i-1)` is
-the spot and `2(i-1)+1` its negative; `<bin>.json` lists the spots and frames. **Merge into bin…**
-appends it to a linked bin (inputs untouched; `<merged>.indices.json` gives the new frame numbers).
+**EXTRACT BIN** writes `YYYY_MM_DD_<N>Frames.bin` (N spots) for MEA3: one frame, every spot a
+bright disc of **Spot Ø** (above the image; the log gives it in DMD px) and the rest dark; `<bin>.json` lists
+the spots. Stored bytes: 255 lit, 0 dark (the DMD set-up changed on 2026-12-07; the lab's older bins
+are the opposite). **objective** (visual *Settings*) is the one in use: the visual µm are its (Spot Ø,
+the calibration's X, Y and stretches, the DMD pixel size, the µm under the mouse). Each objective
+keeps its own calibration and DMD pixel size (one never used starts from the other's, in its µm: ×4
+from 40x to 10x), so calibrate with each once. Spot Ø is real µm: at 10x, 200 µm gives the dots of
+50 µm at 40x. Settings from before it are the 40x's (the camera's 0.67 µm per px); the holo side
+stays for the 40x.
+**camera binning** (visual *Settings*, read only) is the image's binning, as
+Micro-Manager says it or from a file's size; it is set in Micro-Manager. The visual calibration is
+kept for 2x2 images and follows it, so a spot clicked at one place on the sample goes to the same DMD
+place at 1x1 or 2x2. The DMD's x and y are swapped on the sample and one is reversed, by objective
+(`visual.DMD_AXES`, as seen on the rig): at 10x a spot x µm right and y µm down of the DMD centre is
+y / pixel size columns right and x / pixel size rows up from the frame's centre; the 40x turns that
+180° (as many columns left and rows down). **Merge into bin…**
+appends it to a linked bin (inputs untouched; `<merged>.indices.json` gives the new frame number).
+
+**Calibrate from dots** sets the DMD pixel size and the visual calibration from what the camera
+sees. Click 4 or more spots spread over the image (not a square or a grid), Spot Ø big enough to see
+(50 µm = 20 DMD px), **EXTRACT BIN** and play the bin on the DMD (a vec holding frame 0 with an LED
+mix that lights it). Snap, then press **Calibrate from dots**: Oriole finds the bin's dots on the
+image: of the places standing out of the camera noise (6 x at least, the uneven background, a
+bright dot's halo and broad glows such as cells taken away first), those laid out as the bin's dots,
+however uneven their light (one may be missing when the bin has 4 or more: said, and then only
+trusted near the calibration set). It pairs them with the spots asked (every pairing tried; of those fitting as well, the one nearest the
+orientation Oriole expects), and fits the pixel size, place and rotation taking each dot to where it
+was seen (the stretches keep the camera's µm per px). Found and current values, and each dot asked
+and seen, are shown before applying. Oriole warns when the dots are bunched up on the image (do it
+again: the second time they spread), too regular, mirrored or turned from what it expects. Snapped
+binned 1x1 it works the same (the calibration found is kept for 2x2 images). The pixel size found is
+in the µm of the objective set.
 
 ### Holo · SLM
 
