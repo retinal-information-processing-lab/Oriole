@@ -112,3 +112,22 @@ class FakeLink:
 
     def close(self):
         self.port = None
+
+
+def dots_image(seen_px, radius_px, rng, shape=(512, 672), peak=400.0, noise=6.0, peaks=None, halo=0.0,
+               glows=()) -> np.ndarray:
+    """A camera image of DMD dots: soft discs of ``radius_px`` at ``seen_px`` (click coordinates), uneven in
+    brightness (lighting falling off across the image; ``peaks``: each its own), on an offset with a gentle slope and
+    noise. ``halo``: each dot's scattered light, a broad glow of this part of its peak; ``glows``: broad blobs
+    (x, y, sigma, height) such as cells."""
+    h, w = shape
+    yy, xx = np.mgrid[0:h, 0:w] + 0.5
+    img = 100.0 + 0.02 * xx + rng.normal(0, noise, shape)
+    pts = np.asarray(seen_px, float).reshape(-1, 2)
+    for (x, y), top in zip(pts, peaks if peaks is not None else [peak] * len(pts)):
+        light = top * np.exp(-(((x - w * 0.4) / w) ** 2 + ((y - h * 0.6) / h) ** 2))
+        r = np.hypot(xx - x, yy - y)
+        img += light * 0.5 * (1 - np.tanh((r - radius_px) / 3.0)) + halo * light * np.exp(-(r / (3 * radius_px)) ** 2)
+    for x, y, sigma, height in glows:
+        img += height * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2))
+    return img

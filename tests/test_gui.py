@@ -165,7 +165,8 @@ def test_end_to_end(window, tmp_path, monkeypatch):
     w.extract()
     spot_bin = w.last_spot_bin
     assert spot_bin.name == f"{datetime.date.today():%Y_%m_%d}_2Frames.bin"
-    assert read_header(spot_bin)["nb_images"] == 4
+    assert read_header(spot_bin)["nb_images"] == 1
+    assert "(1 frame: the 2 spots bright, 4 DMD px wide (10 µm), the rest dark)" in log()
     info = json.loads(Path(str(spot_bin) + ".json").read_text())
     assert (info["spots"][0]["x_um"], info["spots"][0]["y_um"]) == pytest.approx((13.4, -13.4))   # no mirror
     linked = tmp_path / "linked.bin"
@@ -174,8 +175,8 @@ def test_end_to_end(window, tmp_path, monkeypatch):
     monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (a[2], "")))
     w.merge()
     merged = tmp_path / f"linked_{spot_bin.stem}.bin"
-    assert read_header(merged)["nb_images"] == 15 + 4 and w.config.linked_bin == str(linked)
-    assert "spot 1 at frames 15/16" in log()
+    assert read_header(merged)["nb_images"] == 15 + 1 and w.config.linked_bin == str(linked)
+    assert "15 linked + 1 spot frame, the spots at frame 15" in log()
 
     # --- holo: a mask in a phase mask folder turns Generate yellow; Generate then warns, sweeps only on a yes
     out_dir, masks = Path(w.wf.output_dir), w.mask_dir
@@ -717,16 +718,122 @@ def test_real_mouse_events_reach_the_spots(window):
 def test_wrong_image_size_warns(window):
     w = window
     log = w.log_view.toPlainText
-    w.set_image(np.zeros((1024, 1344), np.float32))        # unbinned camera image
-    assert not w.lbl_image_warning.isHidden()
-    assert w.lbl_image_warning.text() == "WRONG IMAGE SIZE\n1344 × 1024 px"          # short on the panel
-    assert "WRONG IMAGE SIZE: 1344 x 1024 px instead of 672 x 512" in log()        # detailed in the log
-    assert "unbinned camera size: the epi image was not binned 2x2" in log()
+    assert w.lbl_binning.text() == "no image"
+    w.set_image(np.zeros((1024, 1344), np.float32), "unbinned.tif")     # the whole camera binned 1x1
+    assert not w.lbl_image_warning.isHidden() and w.lbl_binning.text() == "1x1 (image size)"
+    assert w.lbl_image_warning.text() == "BINNING 1x1\nholo needs 2x2"              # short on the panel
+    assert "camera binning 1x1 (1344 x 1024 px): the visual side follows it" in log()      # detailed in the log
+    assert "WRONG IMAGE SIZE" not in log()
+    w.set_image(np.zeros((1024, 1344), np.float32), binning="1x1")    # from Micro-Manager
+    assert w.lbl_binning.text() == "1x1 (Micro-Manager)"
     w.set_image(np.zeros((672, 512), np.float32))          # rotated: 512 wide, 672 high
-    assert "512 × 672" in w.lbl_image_warning.text()
-    assert "probably not binned 2x2 (unbinned it would be 1344 x 1024)" in log()
-    w.set_image(np.zeros((512, 672), np.float32))          # 672 wide, 512 high: fine
-    assert w.lbl_image_warning.isHidden()
+    assert w.lbl_image_warning.text() == "WRONG IMAGE SIZE\n512 × 672 px"
+    assert "WRONG IMAGE SIZE: 512 x 672 px instead of 672 x 512. It is not the whole camera" in log()
+    assert w.lbl_binning.text() == "unknown: taken as 2x2" and w.binning is None
+    w.set_image(np.zeros((512, 672), np.float32), binning="1x1")      # 672 wide, 512 high: fine (an older image)
+    assert w.lbl_image_warning.isHidden() and w.lbl_binning.text() == "2x2 (image size)" and w.binning == 2
+    w.reset_image()
+    assert w.lbl_binning.text() == "no image" and w.binning is None
+
+
+def test_objective(window, tmp_path, monkeypatch):
+    """10x and 40x: each its own visual calibration and DMD pixel size (one never used: the other's in its µm, 4 times
+    bigger at 10x), saved; the 40x lays the 10x's dots turned 180° on the DMD; Spot Ø is real µm, drawn as such."""
+    from oriole import visual
+    w = window
+    log = w.log_view.toPlainText
+    assert w.combo_objective.parent().title() == "Settings"
+    assert [w.combo_objective.itemText(i) for i in range(w.combo_objective.count())] == ["10x", "40x"]
+    assert w.combo_objective.currentText() == "40x" and w.config.objective == 40
+    assert w.config.other_objectives["10"]["pixel_size_um"] == pytest.approx(10.0)     # 2.5 µm at 40x, in 10x µm
+    cal40 = Calibration(1.15, -9.04, 0.42, 0.6709, 0.6709)
+    w.visual_box.set_calibration(cal40)
+    w.spin_dmd_px.setValue(0.737)
+    w.config.other_objectives.clear()                   # as Oriole opening with these settings
+    w._keep_other_objectives()
+    (tmp_path / "bins").mkdir()
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(tmp_path / "bins")))
+    w.set_image(np.zeros((512, 672), np.float32), "cells.tif")
+    for x, y in ((178, 141), (453, 129), (219, 308), (418, 324)):
+        w._on_click(float(x), float(y), False)
+    w.spin_diam.setValue(50.0)
+    w.extract()
+    at40 = visual.bin_dots(w.last_spot_bin, w.config)[0], w.diameter_px()
+    frame40 = np.frombuffer(w.last_spot_bin.read_bytes()[8:], np.uint8).reshape(672, 672)
+
+    w.combo_objective.setCurrentText("10x")             # never used: the 40x's, in 10x µm
+    assert w.config.objective == 10 and w.config.pixel_size_um == pytest.approx(4 * 0.737)
+    assert w.config.visual.to_dict() == pytest.approx(Calibration(4.6, -36.16, 0.42, 2.6836, 2.6836).to_dict())
+    assert w.spin_dmd_px.value() == pytest.approx(2.948)
+    saved = json.loads((tmp_path / "cfg.json").read_text())
+    assert saved["objective"] == 10 and saved["pixel_size_um"] == pytest.approx(2.948)
+    assert saved["other_objectives"]["40"]["pixel_size_um"] == 0.737 and "10" not in saved["other_objectives"]
+    assert "objective 10x (was 40x): its own visual calibration" in log() and "is now 17 DMD px" in log()
+    assert "The holo side stays for the 40x" in log()
+    w.spin_diam.setValue(200.0)                                 # 200 µm at 10x: the dots of 50 µm at 40x
+    w.extract()
+    np.testing.assert_allclose(visual.bin_dots(w.last_spot_bin, w.config)[0], 672 - np.asarray(at40[0]), atol=1e-6)
+    frame10 = np.frombuffer(w.last_spot_bin.read_bytes()[8:], np.uint8).reshape(672, 672)
+    assert np.array_equal(frame10, frame40[::-1, ::-1]) and w.diameter_px() == pytest.approx(at40[1])   # turned 180°
+    info = json.loads(Path(str(w.last_spot_bin) + ".json").read_text())
+    assert info["objective"] == 10 and info["dmd_axes"] == [[0.0, 1.0], [-1.0, 0.0]]
+    assert Config.load(tmp_path / "cfg.json").objective == 10
+
+    cal10 = Calibration(6.0, -30.0, 1.0, 2.6836, 2.6836)       # calibrated again at 10x: the 40x's kept
+    w.visual_box.set_calibration(cal10)
+    w.spin_dmd_px.setValue(3.1)
+    w.combo_objective.setCurrentText("40x")
+    assert w.config.objective == 40 and w.config.pixel_size_um == pytest.approx(0.737)
+    assert w.config.visual.to_dict() == pytest.approx(cal40.to_dict())
+    w.combo_objective.setCurrentText("10x")
+    assert w.config.pixel_size_um == pytest.approx(3.1) and w.config.visual.to_dict() == pytest.approx(cal10.to_dict())
+
+
+def test_camera_binning_1x1(window, tmp_path, monkeypatch):
+    """Binned 1x1 (twice the pixels): the spots clicked at the same places on the sample land at the same DMD places,
+    are drawn as big, and Calibrate from dots finds the same calibration, kept for 2x2 images."""
+    from dataclasses import replace
+    from oriole import visual
+    from tests.conftest import dots_image
+    w = window
+    log = w.log_view.toPlainText
+    w.config.visual_cal = Calibration(4.0, -6.0, 1.5, 0.67, 0.66).to_dict()
+    (tmp_path / "bins").mkdir()
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(tmp_path / "bins")))
+    asked = [(178.0, 141.0), (453.0, 129.0), (219.0, 308.0), (418.0, 324.0)]      # 2x2 px
+    w.spin_diam.setValue(50.0)
+    placed = {}
+    for b, shape in ((2, (512, 672)), (1, (1024, 1344))):
+        w.set_image(np.zeros(shape, np.float32), f"cells_{b}x{b}.tif")
+        w.clear()
+        for x, y in asked:
+            w._on_click(x * 2 / b, y * 2 / b, False)
+        w.extract()
+        placed[b] = (visual.bin_dots(w.last_spot_bin, w.config)[0], w.diameter_px())
+        info = json.loads(Path(str(w.last_spot_bin) + ".json").read_text())
+        assert info["camera_binning"] == b and info["image_shape"] == list(shape)
+    np.testing.assert_allclose(placed[1][0], placed[2][0], atol=1e-6)         # the same DMD places
+    assert placed[1][1] == pytest.approx(2 * placed[2][1])                    # drawn as big on the sample
+
+    # the bin on the DMD, snapped binned 1x1: the calibration found, kept for 2x2
+    dots, _ = visual.bin_dots(w.last_spot_bin, w.config)
+    true_cal, true_pixel = Calibration(15.0, -25.0, 2.0, 0.67, 0.67), 1.2
+    seen = true_cal.from_um(visual.dmd_to_um(dots, replace(w.config, pixel_size_um=true_pixel)), (512, 672)) * 2
+    w.set_image(dots_image(seen, 2 * 25.0 / 0.67 * true_pixel / 2.5, np.random.default_rng(0),
+                           shape=(1024, 1344)).astype(np.float32), binning="1x1")
+    w.answers["Visual calibration from the dots"] = "apply"
+    w.calibrate_visual()
+    assert "Image binned 1x1: the stretches are kept for 2x2 images" in w.asked[-1][1]
+    assert f"dot 1 asked at ({asked[0][0] * 2:.0f}, {asked[0][1] * 2:.0f})" in w.asked[-1][1]
+    assert w.config.pixel_size_um == pytest.approx(1.2, rel=0.01)
+    assert abs(w.config.visual.stretch_x) == pytest.approx(0.665)    # their mean kept, for 2x2 images (not 0.3325)
+    probe = np.random.default_rng(1).uniform([0, 0], [672, 512], (50, 2))
+    np.testing.assert_allclose(visual.dmd_px(w.config.visual.to_um(probe, (512, 672)), w.config),
+                               visual.dmd_px(true_cal.to_um(probe, (512, 672)), replace(w.config, pixel_size_um=1.2)),
+                               atol=0.5)
+    assert "visual calibration set from" in log()
 
 
 def test_settings_boxes_apply_and_save(window, tmp_path):
@@ -991,6 +1098,7 @@ def test_micro_manager_snap_and_live(window, monkeypatch):
     wait_for(lambda: w.image is not None)
     assert "image Micro-Manager snap: 672 x 512 px" in log() and w.btn_snap.isEnabled() and w.lbl_image_warning.isHidden()
     assert "Micro-Manager camera: binning 2x2, 100 ms (epi images: 2x2, 1000 ms; set them in Micro-Manager)" in log()
+    assert w.lbl_binning.text() == "2x2 (Micro-Manager)"                     # said by Micro-Manager, not set here
     item = w.view.image_item                            # shown as Micro-Manager shows it: its range, its gamma
     assert list(item.levels) == [100.0, 300.0] and item.lut is not None and item.lut[128] > 128
     w._on_click(100.0, 100.0, False)
@@ -1014,6 +1122,25 @@ def test_micro_manager_snap_and_live(window, monkeypatch):
     wait_for(lambda: log().count("image Micro-Manager snap") == snaps + 1)
     wait_for(lambda: not w.feed.busy)
     assert not src.mm_live                              # Oriole had switched it on: off again
+
+    # an image loaded from a file during Live: Live off, the file stays (no live frame covers it)
+    w.btn_live.click()
+    wait_for(lambda: src.mm_live and w.feed.busy and w.image_source == "Micro-Manager live")
+    photo = w.config_path.parent / "photo.tif"
+    imageio.imwrite(photo, np.full((512, 672), 7, np.uint16))
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(photo), "")))
+    w.load_image_dialog()
+    assert not w.btn_live.isChecked() and w.image_source == str(photo)
+    wait_for(lambda: not w.feed.busy)
+    QtWidgets.QApplication.processEvents()
+    assert w.image_source == str(photo) and w.image[0, 0] == 7 and not src.mm_live
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: ("", "")))
+    w.btn_live.click()                                  # a dialog cancelled: Live goes on
+    wait_for(lambda: w.image_source == "Micro-Manager live")
+    w.load_image_dialog()
+    assert w.btn_live.isChecked()
+    w.btn_live.click()
+    wait_for(lambda: not w.feed.busy)
 
     # stopped in Micro-Manager: Oriole's Live goes off by itself
     w.btn_live.click()
@@ -1403,3 +1530,65 @@ def test_an_image_shown_as_micro_manager_shows_it(window):
     assert list(item.levels) == [200.0, 201.0] and item.lut is None                 # a flat image: one count wide
     w.set_image(img, "experiment.tif")                  # a file: from its darkest to its brightest pixel, no gamma
     assert list(item.levels) == [150.0, 1000.0] and item.lut is None
+
+
+def test_visual_calibration_from_dots(window, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from oriole import visual
+    from tests.conftest import dots_image
+    w = window
+    log = w.log_view.toPlainText
+    shape = (512, 672)
+    assert w.spin_dmd_px.parent() is w.visual_box                      # the pixel size sits in the visual Calibration
+    w.calibrate_visual()
+    assert "snap the image of the spot bin on the DMD first" in log()
+    w.set_image(np.zeros(shape, np.float32), "cells.tif")
+    for x, y in ((178, 141), (453, 129), (219, 308), (418, 324), (300, 220)):    # the spots asked
+        w._on_click(float(x), float(y), False)
+    (tmp_path / "bins").mkdir()
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(tmp_path / "bins")))
+    w.extract()                                                         # Spot Ø 10 µm: 4 DMD px, too small to see
+    assert "4 DMD px wide (10 µm)" in log() and "dots of 4 DMD px are hard to see" in log()
+    w.spin_diam.setValue(50.0)
+    w.extract()
+    assert "20 DMD px wide (50 µm)" in log() and log().count("hard to see") == 1
+    assert json.loads(Path(str(w.last_spot_bin) + ".json").read_text())["diameter_um"] == 50.0
+
+    # the bin on the DMD, snapped: the dots land with a real pixel of 1.2 µm, shifted and turned 2°
+    dots, _ = visual.bin_dots(w.last_spot_bin, w.config)
+    true_cal, true_pixel = Calibration(15.0, -25.0, 2.0, 0.67, 0.67), 1.2
+    seen = true_cal.from_um(visual.dmd_to_um(dots, replace(w.config, pixel_size_um=true_pixel)), shape)
+    w.set_image(dots_image(seen, 25.0 / 0.67 * true_pixel / 2.5, np.random.default_rng(0)).astype(np.float32),
+                "dots.tif")
+    title = "Visual calibration from the dots"
+    w.answers[title] = "keep"
+    w.calibrate_visual()
+    assert w.config.visual == Calibration(0.0, 0.0, 0.0, 0.67, 0.67) and w.config.pixel_size_um == 2.5
+    assert "visual calibration kept as it was" in log() and "Found: pixel size 1.200 µm" in w.asked[-1][1]
+    assert "dot 1 asked at (178, 141)" in w.asked[-1][1]
+
+    w.answers[title] = "apply"
+    w.calibrate_visual()
+    assert w.config.pixel_size_um == pytest.approx(1.2) and w.spin_dmd_px.value() == pytest.approx(1.2)
+    probe = np.random.default_rng(1).uniform([0, 0], [672, 512], (50, 2))
+    np.testing.assert_allclose(visual.dmd_px(w.config.visual.to_um(probe, shape), w.config),
+                               visual.dmd_px(true_cal.to_um(probe, shape), replace(w.config, pixel_size_um=1.2)),
+                               atol=0.5)
+    assert "visual calibration set from" in log()
+    saved = json.loads((tmp_path / "cfg.json").read_text())
+    assert saved["visual_cal"] == w.config.visual.to_dict() and saved["pixel_size_um"] == pytest.approx(1.2)
+
+    # no dots on the image: said, nothing changed
+    w.set_image(np.zeros(shape, np.float32), "dark.tif")
+    w.calibrate_visual()
+    assert "visual calibration not done: no dot on the image" in log()
+    assert (tmp_path / "visual_calibration_last.tif").exists() and "the image is kept in" in log()
+
+    # an old spot bin (spot/negative pairs, no DMD places) is refused
+    old = tmp_path / "bins" / "old.bin"
+    old.write_bytes(b"")
+    (tmp_path / "bins" / "old.bin.json").write_text(json.dumps({"spots": [{"spot": 1, "pos_idx": 0, "neg_idx": 1}]}))
+    w.last_spot_bin = old
+    w.calibrate_visual()
+    assert "made by an older Oriole" in log()

@@ -16,9 +16,11 @@ LEGACY_CONFIG_PATH = Path.home() / ".aule" / "config.json"    # read once when t
 class Config:
     dmd_height: int = 672          # rows of the frame array
     dmd_width: int = 672           # columns of the frame array
-    pixel_size_um: float = 2.5     # size of one DMD frame pixel on the sample
-    spot_diameter_um: float = 10.0
-    visual_cal: dict = field(default_factory=VISUAL_DEFAULT.to_dict)   # camera -> DMD µm
+    pixel_size_um: float = 2.5     # size of one DMD frame pixel on the sample (µm of the objective below)
+    objective: int = 40            # magnification of the objective in use: the visual µm are its
+    spot_diameter_um: float = 10.0  # Spot Ø (above the image): holo spots and the DMD dots of EXTRACT BIN
+    visual_cal: dict = field(default_factory=VISUAL_DEFAULT.to_dict)   # camera -> DMD µm (of the objective)
+    other_objectives: dict = field(default_factory=dict)   # "10": {"visual_cal": {...}, "pixel_size_um": ...}, as left
     holo_cal: dict = field(default_factory=HOLO_DEFAULT.to_dict)       # camera -> Wavefront µm
     last_dir: str = ""             # last directory used in file dialogs
     linked_bin: str = ""           # last bin the spot bin was merged into
